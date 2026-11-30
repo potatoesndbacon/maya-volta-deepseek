@@ -107,6 +107,7 @@ struct MayaDecodeTrace {
 #pragma comment(lib, "winmm.lib")
 #else
 #include <unistd.h>
+#include <fcntl.h>
 #include <cerrno>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -882,6 +883,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         return (uint64_t) (gb * 1073741824.0);
     }();
+    // MAYA_DS4_SLOT_SYNC=N (0, off; needs MAYA_DS4_SLOT_KEEP=1, one conversation at a time): the conversations survive
+    // an engine that ends without its QUIT (a host reset, a kill) - after each request the conversations set aside in
+    // RAM are written to the folder, and the one in the model is too once it has grown N tokens past what the folder
+    // holds of it.  Every .bin is then flushed to the disk (fdatasync) before its .meta is written.  A reset loses at
+    // most the last N tokens of the conversation in the model (read again from its synced copy), not all of it.
+    const size_t slot_sync = slot_max > 0 ? (size_t) std::max(0.0, env_num("MAYA_DS4_SLOT_SYNC", 0)) : 0;
     namespace fs = std::filesystem;
     std::filesystem::path slot_dir;
     struct Slot {
@@ -1045,6 +1052,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::ofstream f(path + ".tmp", std::ios::binary | std::ios::trunc);
             f.write((const char*) s.data->data(), (std::streamsize) s.data->size());
             f.flush();
+            f.close();
+#if !defined(_WIN32)
+            if (f && slot_sync > 0) {   // (on the disk before its .meta names it: a reset leaves no .meta over junk)
+                const int fd = ::open((path + ".tmp").c_str(), O_RDONLY);
+                const bool synced = fd >= 0 && ::fdatasync(fd) == 0;
+                if (fd >= 0) ::close(fd);
+                if (!synced) f.setstate(std::ios::failbit);
+            }
+#endif
             if (!f) {
                 std::filesystem::remove(path + ".tmp", ec);
                 std::fprintf(stderr, "ds4 slots: writing %s.tmp failed (disk full?)\n", path.c_str());
@@ -2069,6 +2085,39 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
         prof_line(s_dec, s);   // DS4_PROF: this request's decode (the CLI's line, a request at a time)
         m.save_profile();
+        if (slot_sync > 0) {   // MAYA_DS4_SLOT_SYNC: after the DONE, so the answer never waits on the disk
+            const auto ts = std::chrono::steady_clock::now();
+            const std::vector<int32_t>& t = m.tokens();
+            size_t on_disk = 0;   // the longest folder copy of the conversation in the model
+            for (const Slot& k : slots)
+                if (!k.data && k.tokens.size() > on_disk && k.tokens.size() <= t.size() &&
+                    std::equal(k.tokens.begin(), k.tokens.end(), t.begin()))
+                    on_disk = k.tokens.size();
+            bool live = false;
+            if (!m.ablating() && t.size() >= slot_min && t.size() >= on_disk + slot_sync) {
+                slot_put(" to sync it");   // (supersedes the folder's shorter copy of it)
+                live = true;
+            }
+            size_t written = 0;
+            while (true) {   // every RAM conversation to the folder (as the engine's end does)
+                size_t i = SIZE_MAX;
+                for (size_t k = 0; k < slots.size(); ++k)
+                    if (slots[k].data) {
+                        i = k;
+                        break;
+                    }
+                if (i == SIZE_MAX) break;
+                if (slot_write_file(slots[i])) ++written;
+                else slot_drop(i);
+            }
+            if (written > 0) {
+                char msg[256];
+                std::snprintf(msg, sizeof msg, "synced %zu conversation(s)%s to the folder in %.2f s", written,
+                              live ? " (the one in the model among them)" : "",
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
+                note(msg);
+            }
+        }
     }
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>).  GEN lines carry rid=<id>, and every
     // line a request causes carries it after its keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ..., ERR <rid> ...);
