@@ -3746,6 +3746,43 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
         if (q < c0 || q >= c1) x4[q] = from_h4(ld_fresh(sum + q));
 }
 
+// MAYA_DS4_AR_ONE: ar_rs16_kernel's values in one exchange - every member reads every other's FP16 row and makes all the
+// sums itself (the same rounding, member order and FP16 sum: the same bits on every member).  It reads nm - 1 rows where
+// the reduce-scatter reads about two, for one flag wait instead of two: faster for a row or two.  A member is never
+// more than one exchange ahead of a reader (it waits for that member's next row), so two slots keep the rows apart
+__global__ void __launch_bounds__(kThreads) ar_one16_kernel(float* x, int n4, float* rows, size_t stride, unsigned* bflags,
+                                                           int nm, int mi, int slot, int slots, unsigned seq) {
+    pdl_wait();   // (no pdl_trigger: as ar_rs16_kernel)
+    float4* x4 = (float4*) x;
+    const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = blockIdx.x * per, hi = min(n4, lo + per);
+    auto rflag = [&](int m) { return bflags + (((size_t) m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
+    auto row = [&](int m) { return (uint2*) (rows + ((size_t) m * slots + slot) * stride); };
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) row(mi)[q] = to_h4(sat4(x4[q]));
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    __syncthreads();
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) {
+        uint2 u[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m)
+            if (m < nm) u[m] = m == mi ? to_h4(sat4(x4[q])) : ld_fresh(row(m) + q);
+        float4 v = from_h4(u[0]);
+#pragma unroll
+        for (int m = 1; m < 4; ++m)
+            if (m < nm) {
+                const float4 p = from_h4(u[m]);
+                v.x = __fadd_rn(v.x, p.x);
+                v.y = __fadd_rn(v.y, p.y);
+                v.z = __fadd_rn(v.z, p.z);
+                v.w = __fadd_rn(v.w, p.w);
+            }
+        x4[q] = from_h4(to_h4(sat4(v)));
+    }
+}
+
 // allreduce_dma's pieces: this member's partial as FP16 (ar_rs16's rounding), its slice's sum from the members' FP16
 // partials in member order, and the other slices' sums back to F32
 __global__ void ar_to16_kernel(const float4* __restrict__ x, int n4, uint2* __restrict__ h) {
@@ -5476,6 +5513,15 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             return (n > 0) ? std::min(n, kArBlocks) : kArBlocks;
         }();
         const int blocks = std::max(1, std::min(ar_blocks, cdiv(n4, kThreads)));
+        // MAYA_DS4_AR_ONE: the most values a one-exchange all-reduce takes (two rows; 0: never)
+        static const int ar_one = [] {
+            const char* v = std::getenv("MAYA_DS4_AR_ONE");
+            return v != nullptr ? std::atoi(v) : 2 * 5120;
+        }();
+        if (f16 && n <= ar_one && a.nm <= 4 && a.slots >= 2 && (gguf::iq::bundle_mask & 2048u)) {
+            pdl_launch(ar_one16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+            return;
+        }
         if (f16)
             pdl_launch(ar_rs16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
         else

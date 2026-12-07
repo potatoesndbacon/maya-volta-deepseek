@@ -1689,17 +1689,28 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
     }
     pdl_launch(down_kernel<T, NE>, grid, kThreads, 0, s, a, (int) grid.y);
 }
+// kernels for 2, 3 and 6 entries an expert (MAYA_IQ_NE_EXACT=0: 1 / 4 / 8 / 16 alone), the same bits
+bool ne_exact() {
+    static const bool on = !(std::getenv("MAYA_IQ_NE_EXACT") && std::getenv("MAYA_IQ_NE_EXACT")[0] == '0');
+    return on && (bundle_mask & 4096u);
+}
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
+    else if (ne == 2 && EPI == 0 && ne_exact()) launch_gu<T, 2, EPI>(a, grid, s);
+    else if (ne == 3 && EPI == 0 && ne_exact()) launch_gu<T, 3, EPI>(a, grid, s);
     else if (ne <= 4) launch_gu<T, 4, EPI>(a, grid, s);
+    else if (ne <= 6 && EPI == 0 && ne_exact()) launch_gu<T, 6, EPI>(a, grid, s);
     else if (ne <= 8) launch_gu<T, 8, EPI>(a, grid, s);
     else launch_gu<T, 16, EPI>(a, grid, s);
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
+    else if (ne == 2 && ne_exact()) launch_dn<T, 2>(a, grid, s);
+    else if (ne == 3 && ne_exact()) launch_dn<T, 3>(a, grid, s);
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
+    else if (ne <= 6 && ne_exact()) launch_dn<T, 6>(a, grid, s);
     else if (ne <= 8) launch_dn<T, 8>(a, grid, s);
     else launch_dn<T, 16>(a, grid, s);
 }
