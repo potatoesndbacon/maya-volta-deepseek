@@ -877,6 +877,24 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+def background_every(tools) -> int:
+    """MAYA_BG_TOOLS=<name>,<name>...: a request that offers one of these tools is a background one (an agent's memory
+    pass): beside a chat, the DeepSeek engine (--parallel) decodes it in one round of MAYA_BG_EVERY (2) and reads its
+    prompt after the chat's.  0: not one."""
+    names = {n.strip() for n in os.environ.get("MAYA_BG_TOOLS", "").split(",") if n.strip()}
+    if not names:
+        return 0
+    for t in tools or ():
+        f = t.get("function") if isinstance(t, dict) else None
+        n = f.get("name") if isinstance(f, dict) else t.get("name") if isinstance(t, dict) else None
+        if n in names:
+            try:
+                return max(1, min(64, int(os.environ.get("MAYA_BG_EVERY", "2"))))
+            except ValueError:
+                return 2
+    return 0
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1220,6 +1238,12 @@ class StrataEngine:
                 v = tune.get(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
                     tune_keys += f" {k}={float(v)!r}"
+            bm = tune.get("bundle")   # the DeepSeek engine's decode-bundle switches left on (a bit mask, for paired A/Bs)
+            if isinstance(bm, int) and not isinstance(bm, bool) and 0 <= bm <= 0xFFFFFFFF:
+                tune_keys += f" bundle={bm}"
+            bg = tune.get("bg")   # the DeepSeek engine's background request: in one shared round of N (1: as any other)
+            if isinstance(bg, int) and not isinstance(bg, bool) and 1 <= bg <= 64:
+                sampling = {**sampling, "_bg": bg}
             sd = tune.get("suffix_draft")   # the DeepSeek engine's prompt lookup beside DSpark: off (0) / on (1)
             if isinstance(sd, int) and not isinstance(sd, bool) and sd in (0, 1):
                 tune_keys += f" suffix_draft={sd}"
@@ -1242,6 +1266,9 @@ class StrataEngine:
             if isinstance(sn, int) and not isinstance(sn, bool) and 0 <= sn <= 15:
                 tune_keys += f" spec_n_min={sn}"
             tune_keys += glm_dsa_tune.engine_keys(tune)   # GLM-5.3's engine knobs (nothing without them)
+        bg = sampling.get("_bg")   # (background_every, or strata_tune's)
+        if isinstance(bg, int) and not isinstance(bg, bool) and bg > 1:
+            tune_keys += f" bg={bg}"
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
@@ -4247,6 +4274,10 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        if sampling and "_bg" in sampling:     # (never a client's own)
+            sampling = {k: v for k, v in sampling.items() if k != "_bg"}
+        if getattr(self.template, "deepseek", False) and background_every(tools) > 1:
+            sampling = {**(sampling or {}), "_bg": background_every(tools)}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):

@@ -473,6 +473,36 @@ __device__ __forceinline__ float fma_no_contract(float a, float b, float c) {
 #endif
 }
 
+// decode<kQ6_K>'s sub-block with ql / qh read in aligned words, shifted into place (upstream #1293): the same bytes, so
+// the same bits.  A block is 2-byte aligned: the words read stay inside the block, or begin at most 2 bytes before one
+// that starts 2 past a word (inside the matrix's allocation, whose start is word aligned: mv's check).
+__device__ __forceinline__ void decode_q6_words(const uint8_t* __restrict__ row, int kb, Sub& s) {
+    const uint8_t* b = row + (size_t) (kb >> 3) * Ty<kQ6_K>::B;
+    const int ib = kb & 7, hf = ib >> 2, qt = ib & 3;
+    const uint8_t* ql = b + 64 * hf + 32 * (qt & 1);
+    const uint8_t* qh = b + 128 + 32 * hf;
+    const int8_t* sc = (const int8_t*) (b + 192 + 8 * hf + 2 * qt);
+    const uint32_t sh = 8u * (uint32_t) ((uintptr_t) ql & 3u);
+    const uint32_t* la = (const uint32_t*) ((uintptr_t) ql & ~(uintptr_t) 3);
+    const uint32_t* ha = (const uint32_t*) ((uintptr_t) qh & ~(uintptr_t) 3);
+    uint32_t lw[9], hw[9];
+#pragma unroll
+    for (int t = 0; t < 9; ++t) {
+        lw[t] = la[t];
+        hw[t] = ha[t];
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const uint32_t v = ((__funnelshift_r(lw[t], lw[t + 1], sh) >> (4 * (qt >> 1))) & 0x0f0f0f0fu) |
+                           (((__funnelshift_r(hw[t], hw[t + 1], sh) >> (2 * qt)) & 0x03030303u) << 4);
+        const uint32_t lo = (~v) & 0x20202020u;
+        s.q[t] = (int) ((v ^ 0x20202020u) | (lo << 1) | (lo << 2));
+    }
+    s.s0 = sc[0];
+    s.s1 = sc[1];
+    s.d = h2f(b + 208);
+}
+
 // the sub-block against 32 int8 activations (xa: values 0..15, xb: 16..31), before their scale: an exact integer dot,
 // its scales in F32 (explicit roundings: every instantiation the same bits)
 template <int T>
@@ -1256,6 +1286,73 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
         }
 }
 
+// Q6_K GEMVs (upstream #1292 / #1308): R = 2 rows a warp, a sub-block's activations loaded once for both.  Each row's
+// sub-blocks, fmaf order and warp_sum are mv_kernel's: the same bits.  HOLD (8 columns): the rows' sub-blocks decoded
+// first, each column's activations loaded beside its dots.  R = 1: one column, mv_kernel with the aligned-word loads.
+template <int NC, int R, bool HOLD = (NC >= 8)>
+__global__ void __launch_bounds__(kThreads, R > 1 && (NC <= 4 || HOLD) ? 3 : 1) q6_rows_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const int nr = min(R, b.n - row0);
+    const int nsb = b.k / 32;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    if constexpr (HOLD) {
+        for (int kb = lane; kb < nsb; kb += 32) {
+            Sub sr[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (r < nr) decode_q6_words(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < b.ncol) {
+                    const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                    const int4 xa = xp[0], xb = xp[1];
+                    const float xd = b.xd[(size_t) c * nsb + kb];
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        if (r < nr) acc[r][c] = fmaf(xd, sub_dot<kQ6_K>(sr[r], xa, xb), acc[r][c]);
+                }
+        }
+    } else {
+        for (int kb = lane; kb < nsb; kb += 32) {
+            int4 xa[NC], xb[NC];
+            float xd[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < b.ncol) {
+                    const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                    xa[c] = xp[0];
+                    xb[c] = xp[1];
+                    xd[c] = b.xd[(size_t) c * nsb + kb];
+                }
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (r < nr) {
+                    Sub s;
+                    decode_q6_words(b.w + (size_t) (row0 + r) * b.ld, kb, s);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c)
+                        if (c < b.ncol) acc[r][c] = fmaf(xd[c], sub_dot<kQ6_K>(s, xa[c], xb[c]), acc[r][c]);
+                }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (r < nr && c < b.ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0) b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
+}
+
 // ---------------------------------------------------------------- the prompt sets' light experts
 // A set's experts of a few rows (<= kLightRows: a prompt of a few hundred tokens spreads ~10 over most of 384 experts)
 // in the token kernels' form: each weight sub-block decoded once and dotted with every row's int8 input (rounded per 32
@@ -1592,17 +1689,28 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
     }
     pdl_launch(down_kernel<T, NE>, grid, kThreads, 0, s, a, (int) grid.y);
 }
+// kernels for 2, 3 and 6 entries an expert (MAYA_IQ_NE_EXACT=0: 1 / 4 / 8 / 16 alone), the same bits
+bool ne_exact() {
+    static const bool on = !(std::getenv("MAYA_IQ_NE_EXACT") && std::getenv("MAYA_IQ_NE_EXACT")[0] == '0');
+    return on && (bundle_mask & 4096u);
+}
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
+    else if (ne == 2 && EPI == 0 && ne_exact()) launch_gu<T, 2, EPI>(a, grid, s);
+    else if (ne == 3 && EPI == 0 && ne_exact()) launch_gu<T, 3, EPI>(a, grid, s);
     else if (ne <= 4) launch_gu<T, 4, EPI>(a, grid, s);
+    else if (ne <= 6 && EPI == 0 && ne_exact()) launch_gu<T, 6, EPI>(a, grid, s);
     else if (ne <= 8) launch_gu<T, 8, EPI>(a, grid, s);
     else launch_gu<T, 16, EPI>(a, grid, s);
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
+    else if (ne == 2 && ne_exact()) launch_dn<T, 2>(a, grid, s);
+    else if (ne == 3 && ne_exact()) launch_dn<T, 3>(a, grid, s);
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
+    else if (ne <= 6 && ne_exact()) launch_dn<T, 6>(a, grid, s);
     else if (ne <= 8) launch_dn<T, 8>(a, grid, s);
     else launch_dn<T, 16>(a, grid, s);
 }
@@ -1721,9 +1829,35 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     return true;
 }
 
+bool q6_rows_on() {
+    static const bool on = !(std::getenv("MAYA_IQ_Q6_ROWS") && std::getenv("MAYA_IQ_Q6_ROWS")[0] == '0');
+    return on && (iq::bundle_mask & 1u);
+}
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+#if !defined(STRATA_USE_HIP)
+    // (MAYA_IQ_Q6_ROWS=0: mv_kernel, as before.  Measured on V100S at this model's shapes: outputs under 1280 rows (kv)
+    //  stay on mv_kernel at 2+ columns; over 8 columns too)
+    if constexpr (T == kQ6_K) {
+        if (q6_rows_on() && max_c <= 8) {
+            const dim3 g2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+            if (max_c <= 1) {
+                if (max_n >= 8192) pdl_launch(q6_rows_kernel<1, 2>, g2, kThreads, 0, s, J);
+                else pdl_launch(q6_rows_kernel<1, 1>, grid, kThreads, 0, s, J);
+                return;
+            }
+            if (max_n >= 1280) {
+                if (max_c <= 2) pdl_launch(q6_rows_kernel<2, 2>, g2, kThreads, 0, s, J);
+                else if (max_c <= 3) pdl_launch(q6_rows_kernel<3, 2>, g2, kThreads, 0, s, J);
+                else if (max_c <= 4) pdl_launch(q6_rows_kernel<4, 2>, g2, kThreads, 0, s, J);
+                else if (max_c <= 6) pdl_launch(q6_rows_kernel<6, 2>, g2, kThreads, 0, s, J);
+                else pdl_launch(q6_rows_kernel<8, 2>, g2, kThreads, 0, s, J);
+                return;
+            }
+        }
+    }
+#endif
     if (max_c <= 1) pdl_launch(mv_kernel<T, 1>, grid, kThreads, 0, s, J);
     else if (max_c <= 4) pdl_launch(mv_kernel<T, 4>, grid, kThreads, 0, s, J);
     else pdl_launch(mv_kernel<T, 16>, grid, kThreads, 0, s, J);
@@ -1732,6 +1866,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
 }  // namespace
 
 bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
+unsigned bundle_mask = ~0u;
 bool mv_supported(int t) { return block_bytes(t) > 0; }
 
 int block_bytes(int t) {

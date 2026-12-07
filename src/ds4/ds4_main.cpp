@@ -107,6 +107,7 @@ struct MayaDecodeTrace {
 #pragma comment(lib, "winmm.lib")
 #else
 #include <unistd.h>
+#include <fcntl.h>
 #include <cerrno>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -537,6 +538,9 @@ struct Req {
     int spec = -1;          // spec=0|1: this request drafts or not (-1: as the engine was started)
     float conf = -1.0f;     // dspark_conf=F: the drafts' confidence floor for this request (-1: the engine's)
     float cum = -1.0f;      // dspark_cum=F: the cut on the product of the confidences (-1: the engine's, dspark_cum_default)
+    unsigned bundle = ~0u;  // bundle=MASK: the decode bundle's switches left on (gguf::iq::bundle_mask)
+    int bg = 0;             // bg=N: a background request (--parallel): beside an answer that is not, it is in one round of N
+                            // and its prompt waits behind that one's (0 / 1: as any other)
     float relax = -1.0f;    // spec_relax=F: MARS-style relaxed verification for this request (0: the exact rule;
                             // -1: the engine's, spec_relax_default)
     int lookup = -1;        // suffix_draft=0|1: this request's prompt lookup off / on (-1: as the engine was started)
@@ -701,6 +705,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "dspark_cum" || k == "spec_cum") r.cum = std::strtof(v.c_str(), nullptr);
         else if (k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);   // (the server's strata_tune names)
+        else if (k == "bundle") r.bundle = (unsigned) std::strtoul(v.c_str(), nullptr, 0);
         else if (k == "spec_relax") r.relax = std::strtof(v.c_str(), nullptr);
         else if (k == "suffix_draft") r.lookup = std::atoi(v.c_str()) != 0;
         else if (k == "penalty_last_n") r.pen_n = std::atoi(v.c_str());
@@ -714,6 +719,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "think_weak") { for (int x : parse_ids(v)) r.soft_weak.insert(x); }
         else if (k == "think_dig") { for (int x : parse_ids(v)) r.soft_dig.insert(x); }
         else if (k == "rid") r.rid = std::atoll(v.c_str());
+        else if (k == "bg") r.bg = std::max(0, std::min(64, std::atoi(v.c_str())));
         else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
         else if (k == "marks") {
             for (int x : parse_ids(v))
@@ -882,6 +888,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         return (uint64_t) (gb * 1073741824.0);
     }();
+    // MAYA_DS4_SLOT_SYNC=N (0, off; needs MAYA_DS4_SLOT_KEEP=1, one conversation at a time): the conversations survive
+    // an engine that ends without its QUIT (a host reset, a kill) - after each request the conversations set aside in
+    // RAM are written to the folder, and the one in the model is too once it has grown N tokens past what the folder
+    // holds of it.  Every .bin is then flushed to the disk (fdatasync) before its .meta is written.  A reset loses at
+    // most the last N tokens of the conversation in the model (read again from its synced copy), not all of it.
+    const size_t slot_sync = slot_max > 0 ? (size_t) std::max(0.0, env_num("MAYA_DS4_SLOT_SYNC", 0)) : 0;
     namespace fs = std::filesystem;
     std::filesystem::path slot_dir;
     struct Slot {
@@ -1045,6 +1057,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::ofstream f(path + ".tmp", std::ios::binary | std::ios::trunc);
             f.write((const char*) s.data->data(), (std::streamsize) s.data->size());
             f.flush();
+            f.close();
+#if !defined(_WIN32)
+            if (f && slot_sync > 0) {   // (on the disk before its .meta names it: a reset leaves no .meta over junk)
+                const int fd = ::open((path + ".tmp").c_str(), O_RDONLY);
+                const bool synced = fd >= 0 && ::fdatasync(fd) == 0;
+                if (fd >= 0) ::close(fd);
+                if (!synced) f.setstate(std::ios::failbit);
+            }
+#endif
             if (!f) {
                 std::filesystem::remove(path + ".tmp", ec);
                 std::fprintf(stderr, "ds4 slots: writing %s.tmp failed (disk full?)\n", path.c_str());
@@ -1943,6 +1964,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f ? r.pen_repeat : 1.0f,
                         std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f, std::isfinite(r.pen_present) ? r.pen_present : 0.0f);
         m.set_logit_bias(r.bias);
+        strata::ds4::gguf::iq::bundle_mask = r.bundle;
         m.set_spec_relax(r.relax >= 0.0f ? r.relax : spec_relax_default());
         m.set_logprobs(r.logprobs);   // (logprobs=<k>: each token's row, kept as its token is: tok_lp, got_lp)
         int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
@@ -2069,6 +2091,49 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
         prof_line(s_dec, s);   // DS4_PROF: this request's decode (the CLI's line, a request at a time)
         m.save_profile();
+        if (slot_sync > 0) {   // MAYA_DS4_SLOT_SYNC: after the DONE, so the answer never waits on the disk
+            const auto ts = std::chrono::steady_clock::now();
+            const std::vector<int32_t>& t = m.tokens();
+            // what the folder holds of the conversation in the model: the most a copy shares with it from token 0 (a
+            // client renders its last answer again its own way - without the reasoning - so the copy written after
+            // that answer parts from the conversation near its end, and still holds all of it before)
+            const auto shared = [&t](const std::vector<int32_t>& k) {
+                const size_t n = std::min(k.size(), t.size());
+                return (size_t) (std::mismatch(k.begin(), k.begin() + (long) n, t.begin()).first - k.begin());
+            };
+            size_t on_disk = 0;
+            for (const Slot& k : slots)
+                if (!k.data) on_disk = std::max(on_disk, shared(k.tokens));
+            bool live = false;
+            if (!m.ablating() && t.size() >= slot_min && t.size() >= on_disk + slot_sync) {
+                slot_put(" to sync it");   // (supersedes the folder's copies that are a prefix of it)
+                live = true;
+                // ... and the ones that part from it only in their last slot_sync tokens: earlier syncs of it
+                for (size_t i = slots.size(); i-- > 0;)
+                    if (!slots[i].data && slots[i].tokens.size() > slot_min &&
+                        shared(slots[i].tokens) + slot_sync >= slots[i].tokens.size())
+                        slot_drop(i);
+            }
+            size_t written = 0;
+            while (true) {   // every RAM conversation to the folder (as the engine's end does)
+                size_t i = SIZE_MAX;
+                for (size_t k = 0; k < slots.size(); ++k)
+                    if (slots[k].data) {
+                        i = k;
+                        break;
+                    }
+                if (i == SIZE_MAX) break;
+                if (slot_write_file(slots[i])) ++written;
+                else slot_drop(i);
+            }
+            if (written > 0) {
+                char msg[256];
+                std::snprintf(msg, sizeof msg, "synced %zu conversation(s)%s to the folder in %.2f s", written,
+                              live ? " (the one in the model among them)" : "",
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
+                note(msg);
+            }
+        }
     }
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>).  GEN lines carry rid=<id>, and every
     // line a request causes carries it after its keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ..., ERR <rid> ...);
@@ -2159,7 +2224,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             held = std::move(held_of[(size_t) s]);
             held_of[(size_t) s].clear();
         };
-        const auto penalties = [&](const Req& r) {   // (and its logit_bias: the request's picks, set before each)
+        const auto penalties = [&](const Req& r) {   // (its logit_bias and spec_relax too: the request's picks, before each)
+            m.set_spec_relax(r.relax >= 0.0f ? r.relax : spec_relax_default());
             m.set_penalties(r.pen_n < 0 ? INT_MAX : r.pen_n,
                             std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f ? r.pen_repeat : 1.0f,
                             std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f,
@@ -2215,7 +2281,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
             a.in_think = a.r.think_budget > 0 && a.r.think_end >= 0;
             penalties(a.r);
-            m.set_spec_relax(a.r.relax >= 0.0f ? a.r.relax : spec_relax_default());
+            strata::ds4::gguf::iq::bundle_mask = a.r.bundle;
             m.set_logprobs(a.r.logprobs);
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
@@ -2239,6 +2305,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // is through in its turn, so a short question does not wait a round of long reads' pieces
         const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece; };
         const auto join_read = [&](Act* a) {
+            if (a->r.bg <= 1) {   // (bg: ahead of the background prompts, where any waits)
+                auto at = std::find_if(read_line.begin(), read_line.end(), [](const Act* x) { return x->r.bg > 1; });
+                if (at != read_line.end()) {
+                    read_line.insert(at, a);
+                    return;
+                }
+            }
             if (!read_pieces || !one_piece(a)) {   // (arrival: in the order they came)
                 read_line.push_back(a);
                 return;
@@ -2325,6 +2398,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         strata::ds4::evt::Engine eng;
         bool quit = false;
         bool turn_queued = false;   // (one turn in the queue at a time: each queues the next as it ends)
+        unsigned bg_turn = 0;       // (the rounds so far: a background request's share of them)
         int rounds = 0;             // (the rounds since the last piece, and their time; the last piece's time)
         double rounds_ms = 0, piece_ms = 0;
         // (with a share, a prompt whole in one piece next goes after a round: its read is short and its first token
@@ -2349,9 +2423,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<Act*> need;
             const long long n0 = busy_n;
             const bool several = acts.size() > 1;
+            // (bg=N: beside an answer that is not a background one, a background one sits out all but one round of N)
+            const bool fg = std::any_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& x) {
+                return !x->reading && !x->done && x->r.bg <= 1;
+            });
+            ++bg_turn;
             for (auto& ap : acts) {
                 Act& a = *ap;
                 if (a.reading) continue;
+                if (fg && a.r.bg > 1 && bg_turn % (unsigned) a.r.bg != 0 && !in.stopped(a.r.rid)) continue;
                 for (;;) {
                     if (in.stopped(a.r.rid)) {
                         a.finish = "cancel";
@@ -2644,8 +2724,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool alone = read_line.empty() && !answering;
             if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
             if (a->reading && !a->done) {   // (arrival: the prompt in front keeps its turn, the later ones wait for it)
-                if (read_pieces) read_line.push_back(a);
-                else read_line.push_front(a);
+                if (!read_pieces) read_line.push_front(a);
+                else   // (to the back; a background prompt's back is behind every other's)
+                    read_line.insert(a->r.bg > 1 ? read_line.end()
+                                                 : std::find_if(read_line.begin(), read_line.end(),
+                                                                [](const Act* x) { return x->r.bg > 1; }),
+                                     a);
             }
         };
         std::function<void()> settle;
