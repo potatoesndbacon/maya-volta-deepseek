@@ -1506,6 +1506,197 @@ void index_tc_launch(int gx, int gy, cudaStream_t s, const float* q, const float
                lim, out, out_stride, ntiles);
 }
 
+// Volta (compute capability 7.x): index_score_tc_kernel's integers through the FP16 tensor cores (wmma m16n16k16, FP32
+// accumulator).  The integers (twice the E2M1 codes, at most 12 in magnitude) are exact halves, their products exact and
+// a 32-value block's sum at most 32 x 144 in FP32 - exact in any order - so each block's dot is index_score_tc_kernel's
+// integer, and its scaling and the four blocks' FP32 sum are that kernel's too (c 2^eq exact, then one fma a block in
+// block order): the heads' scores bit for bit those of compute capability 8.0's kernel; only the heads' weighted sum
+// runs in another order (fixed - no atomics).  The accumulator fragment's element order is not documented on Volta: each
+// lane reads its elements' (key, head) off a fragment loaded from an index matrix.
+// A warp: 16 keys of the tile (A, row-major) against QT x 2 tiles of 16 heads (B, column-major: Qs's rows).
+constexpr int kIxHmLD = 128 + 8;   // (halves a row: 272 bytes, 32-byte aligned every 16 rows for wmma's loads)
+template <int QT>
+constexpr size_t index_hm_smem() {
+    return (size_t) (128 + QT * 32) * kIxHmLD * 2 + (size_t) (128 + QT * 32) * 4 * 4 + (size_t) 8 * 256 * 4;
+}
+template <int QT>
+__global__ void __launch_bounds__(256) index_score_hmma_kernel(const float* __restrict__ q, const float* __restrict__ w,
+                                                               const uint8_t* __restrict__ kp, int heads, int n, int T,
+                                                               const int* __restrict__ cand, int cand_stride, int blk,
+                                                               Rows lim, float* __restrict__ out, long long out_stride,
+                                                               int ntiles) {
+    pdl_wait();
+    pdl_trigger();
+#if !defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    using namespace nvcuda;
+    constexpr int HD = 128, KT = 128, LD = kIxHmLD, NQ = QT * 32, NB = HD / 32;
+    constexpr size_t RB = kv_row_bytes(kKvFp4p, HD);
+    extern __shared__ __align__(32) unsigned char hm_smem[];   // Ks [KT][LD], Qs [NQ][LD] (half), ek, eq, red
+    __half* Ks = (__half*) hm_smem;
+    __half* Qs = Ks + KT * LD;
+    float* ek = (float*) (Qs + NQ * LD);   // [key][block]: 2^(scale - 128), 0 for a scale byte 0
+    float* eq = ek + KT * NB;              // [head][block]: 2^(e - 4)
+    float* red = eq + NQ * NB;             // a warp's 16 x 16 floats (the layout probe, then the heads' sums)
+    __shared__ float ws[NQ];
+    __shared__ int ln_s[QT], lk_s[QT];
+    const int t0 = blockIdx.y * QT;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    typedef wmma::fragment<wmma::accumulator, 16, 16, 16, float> Acc;
+    constexpr int NE = Acc::num_elements;
+    // the lane's accumulator elements: key row kr_[i], head column hc_[i] (from an index matrix)
+    float* rw = red + warp * 256;
+    int kr_[NE], hc_[NE];
+    {
+        for (int i = lane; i < 256; i += 32) rw[i] = (float) i;
+        __syncwarp();
+        Acc pr;
+        wmma::load_matrix_sync(pr, rw, 16, wmma::mem_row_major);
+#pragma unroll
+        for (int i = 0; i < NE; ++i) {
+            const int x = (int) pr.x[i];
+            kr_[i] = x >> 4;
+            hc_[i] = x & 15;
+        }
+        __syncwarp();
+    }
+    // the queries to integers as index_score_tc_kernel's (halves here)
+    for (int r0 = warp * 4; r0 < NQ; r0 += (blockDim.x >> 5) * 4) {
+        float4 v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int r = r0 + u, t = t0 + r / 32, h = r % 32;
+            v[u] = t < T && h < heads ? *(const float4*) (q + ((size_t) t * heads + h) * HD + lane * 4)
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            float a = fmaxf(fmaxf(fabsf(v[u].x), fabsf(v[u].y)), fmaxf(fabsf(v[u].z), fabsf(v[u].w)));
+            for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 126 : 0;
+            const float sc = __int_as_float((127 + 4 - e) << 23);
+            __half* qd = Qs + (r0 + u) * LD + lane * 4;
+            qd[0] = __int2half_rn((int) (int8_t) __float2int_rn(v[u].x * sc));
+            qd[1] = __int2half_rn((int) (int8_t) __float2int_rn(v[u].y * sc));
+            qd[2] = __int2half_rn((int) (int8_t) __float2int_rn(v[u].z * sc));
+            qd[3] = __int2half_rn((int) (int8_t) __float2int_rn(v[u].w * sc));
+            if ((lane & 7) == 0) eq[(r0 + u) * NB + lane / 8] = __int_as_float((127 + e - 4) << 23);
+        }
+    }
+    for (int i = threadIdx.x; i < NQ; i += blockDim.x) {
+        const int t = t0 + i / 32, h = i % 32;
+        ws[i] = t < T && h < heads ? w[(size_t) t * 64 + h] : 0.0f;
+    }
+    if ((int) threadIdx.x < QT) {
+        int a = 0, b = 0;
+        if (t0 + (int) threadIdx.x < T) rows_at(lim, t0 + (int) threadIdx.x, a, b);
+        ln_s[threadIdx.x] = a, lk_s[threadIdx.x] = b;
+    }
+    __syncthreads();
+    const int* cd = cand != nullptr ? cand + (size_t) t0 * cand_stride : nullptr;   // (QT 1 with candidates)
+    auto pos_of = [&](int i, int tq) -> int {
+        if (i >= n) return -1;
+        int p = i;
+        if (cd != nullptr) {
+            if (i >= lk_s[tq] * blk) return -1;
+            p = cd[i / blk] * blk + i % blk;
+        }
+        return p < ln_s[tq] ? p : -1;
+    };
+    constexpr int NW = KT * (HD / 8) / 256;
+    uint32_t rwd[NW], sb[NW];
+    auto fetch = [&](int tile) {
+#pragma unroll
+        for (int u = 0; u < NW; ++u) {
+            const int x = threadIdx.x + u * 256, j = x / (HD / 8), c = (x % (HD / 8)) * 8, i = tile * KT + j;
+            const int p = cd != nullptr ? pos_of(i, 0) : i < n ? i : -1;
+            if (p >= 0) {
+                const uint8_t* kr = kp + (size_t) p * RB;
+                rwd[u] = *(const uint32_t*) (kr + c / 2);
+                sb[u] = (c & 31) == 0 ? kr[HD / 2 + c / 32] : 0u;
+            } else
+                rwd[u] = 0u, sb[u] = 128u;
+        }
+    };
+    auto stage = [&]() {
+#pragma unroll
+        for (int u = 0; u < NW; ++u) {
+            const int x = threadIdx.x + u * 256, j = x / (HD / 8), c = (x % (HD / 8)) * 8;
+            __align__(16) __half hv[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const uint32_t cc = (rwd[u] >> (4 * e)) & 15u;
+                const int v = (int) ((0x0C08060403020100ull >> (8 * (cc & 7u))) & 0xffu);
+                hv[e] = __int2half_rn(cc & 8u ? -v : v);
+            }
+            *(uint4*) (Ks + j * LD + c) = *(const uint4*) hv;
+            if ((c & 31) == 0) ek[j * NB + c / 32] = sb[u] != 0u ? ldexpf(1.0f, (int) sb[u] - 128) : 0.0f;
+        }
+    };
+    const int k0 = warp * 16;
+    if (blockIdx.x < ntiles) fetch(blockIdx.x);
+    for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+        const int i0 = tile * KT;
+        stage();
+        __syncthreads();
+        if (tile + (int) gridDim.x < ntiles) fetch(tile + gridDim.x);   // (in flight beside the MMAs below)
+        Acc acc[QT * 2];
+#pragma unroll
+        for (int ht = 0; ht < QT * 2; ++ht) wmma::fill_fragment(acc[ht], 0.0f);
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
+            wmma::load_matrix_sync(a0, Ks + k0 * LD + b * 32, LD);
+            wmma::load_matrix_sync(a1, Ks + k0 * LD + b * 32 + 16, LD);
+            float sk[NE];
+#pragma unroll
+            for (int i = 0; i < NE; ++i) sk[i] = ek[(k0 + kr_[i]) * NB + b];
+#pragma unroll
+            for (int ht = 0; ht < QT * 2; ++ht) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b0, b1;
+                wmma::load_matrix_sync(b0, Qs + ht * 16 * LD + b * 32, LD);
+                wmma::load_matrix_sync(b1, Qs + ht * 16 * LD + b * 32 + 16, LD);
+                Acc c;
+                wmma::fill_fragment(c, 0.0f);
+                wmma::mma_sync(c, a0, b0, c);
+                wmma::mma_sync(c, a1, b1, c);
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    acc[ht].x[i] = fmaf(c.x[i] * eq[(ht * 16 + hc_[i]) * NB + b], sk[i], acc[ht].x[i]);   // (c 2^eq exact)
+            }
+        }
+        // relu, the head weights; a key's 32 heads summed by its lane in head order, through the warp's red
+#pragma unroll
+        for (int tq = 0; tq < QT; ++tq) {
+            float s = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                Acc& a = acc[tq * 2 + u];
+#pragma unroll
+                for (int i = 0; i < NE; ++i) a.x[i] = fmaxf(a.x[i], 0.0f) * ws[tq * 32 + u * 16 + hc_[i]];
+                wmma::store_matrix_sync(rw, a, 16, wmma::mem_row_major);
+                __syncwarp();
+                if (lane < 16)
+#pragma unroll
+                    for (int h = 0; h < 16; ++h) s += rw[lane * 16 + h];
+                __syncwarp();
+            }
+            const int t = t0 + tq, ia = i0 + k0 + lane;
+            if (lane < 16 && t < T && ia < n) out[(long long) t * out_stride + ia] = pos_of(ia, tq) >= 0 ? s : -INFINITY;
+        }
+        __syncthreads();   // (the next tile's rows over these)
+    }
+#else
+    __trap();
+#endif
+}
+template <int QT>
+void index_hm_launch(int gx, int gy, cudaStream_t s, const float* q, const float* w, const uint8_t* kp, int heads, int n,
+                     int T, const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                     int ntiles) {
+    pdl_launch(index_score_hmma_kernel<QT>, dim3(gx, gy), 256, index_hm_smem<QT>(), s, q, w, kp, heads, n, T, cand, cand_stride,
+               blk, lim, out, out_stride, ntiles);
+}
+
 // a thread a position: its key row (KF: kKvFp4p packed, or BF16) against every head's query (shared memory), relu,
 // weighted sum
 template <int HD, int KF>
@@ -4598,6 +4789,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #endif
     if (tc && tc_ok && kfmt == kKvFp4p) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
         static std::atomic<uint64_t> opted{0}, capable{0};   // (capable: compute capability 8.0+, CUDA - mma's int8; gfx11)
+        static std::atomic<uint64_t> hm_capable{0};          // (compute capability 7.x: wmma's FP16)
         static int sms[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
@@ -4613,6 +4805,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                 cudaFuncSetAttribute(index_score_tc_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<5>());
                 cudaFuncSetAttribute(index_score_tc_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<6>());
                 capable.fetch_or(1ull << dev);
+            } else if (major == 7) {   // (Volta / Turing: the FP16 tensor cores' kernel, index_score_hmma_kernel)
+                cudaFuncSetAttribute(index_score_hmma_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_hm_smem<1>());
+                cudaFuncSetAttribute(index_score_hmma_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_hm_smem<2>());
+                cudaFuncSetAttribute(index_score_hmma_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_hm_smem<3>());
+                cudaFuncSetAttribute(index_score_hmma_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_hm_smem<4>());
+                hm_capable.fetch_or(1ull << dev);
+                std::fprintf(stderr, "ds4: GPU%d the indexer's scores on the FP16 tensor cores (DS4_INDEX_TC=1)\n", dev);
             }
 #else
             (void) major;
@@ -4648,6 +4847,22 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             }
             return;
         }
+#if !defined(STRATA_USE_HIP)
+        // (up to 4 queries a block: 96 KB of shared memory; bundle bit 16384 per request - a paired A/B's other arm)
+        if ((hm_capable.load(std::memory_order_relaxed) >> dev & 1u) && (gguf::iq::bundle_mask & 16384u)) {
+            const int qh = cand != nullptr ? 1 : T <= 4 ? T : T <= 6 ? 3 : 4;
+            const int qg = (T + qh - 1) / qh, ntiles = (n + 127) / 128;
+            const int gx = std::max(1, std::min(ntiles, 2 * sms[dev & 63] / qg));
+            const uint8_t* kp = (const uint8_t*) k;
+            switch (qh) {
+            case 1: index_hm_launch<1>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            case 2: index_hm_launch<2>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            case 3: index_hm_launch<3>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            default: index_hm_launch<4>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+            }
+            return;
+        }
+#endif
     }
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
