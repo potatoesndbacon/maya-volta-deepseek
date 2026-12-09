@@ -4076,8 +4076,8 @@ class Service:
         rep = loop_guard.tool_repeat(messages)
         if rep is None:
             return messages
-        print(f"[maya] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
-              flush=True)
+        how = f"in a row, only `{rep.change}` changing," if rep.change else "with the same arguments and"
+        print(f"[maya] loop guard: `{rep.name}` {rep.times} times {how} the same result: a note after it", flush=True)
         with self.status_lock:
             self.loop_guard_counts["tool_repeats"] += 1
         return messages + [{"role": "user", "content": loop_guard.tool_note(rep)}]

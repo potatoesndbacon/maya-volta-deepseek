@@ -707,6 +707,38 @@ class ToolRepeat(unittest.TestCase):
         self.assertIsNone(LG.tool_repeat(self.messages(agent(NMCLI, NMCLI, NMCLI, user="x")) +
                                          [{"role": "user", "content": "thanks"}]))
 
+    def test_a_near_repeat_counts(self):
+        """DeepSeek-V4.1 at 230K ran one gdb script 11 times, renaming it each time (bmp-stepD, bmp-stepE, ...)."""
+        regs = "pc 0x800028e <bitbang_byte+58>\nr4 0x40010000\nr5 0x80000\nr6 0x8\n[Inferior 1 detached]"
+
+        def step(x):
+            return (f"ssh pi 'cat > /tmp/bmp-step{x}.gdb <<EOF\nattach 1\nbreak bitbang_byte\nstepi\nEOF\n"
+                    f"gdb-multiarch -batch -x /tmp/bmp-step{x}.gdb st7735-test.elf'", regs)
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(step("C"), step("D")))))         # twice: not yet
+        rep = LG.tool_repeat(self.messages(agent(GREP, step("C"), step("D"), step("E"))))
+        self.assertEqual((rep.name, rep.times), ("bash", 3))
+        self.assertEqual(rep.change, "/tmp/bmp-stepD.gdb -> /tmp/bmp-stepE.gdb")
+        notes = [LG.tool_note(LG.tool_repeat(self.messages(agent(*[step(x) for x in "CDEFGHI"[:n]]))))
+                 for n in range(3, 8)]
+        self.assertIn("only difference between the calls", notes[0])
+        self.assertIn("answer the user now", notes[0])
+        self.assertNotIn("blocked", " ".join(notes))            # (blocks match exact arguments: never promised here)
+        self.assertEqual(len(set(notes[:3])), 3)
+        self.assertEqual(notes[3][:40], notes[0][:40])            # round again
+        self.assertIn("a 7th time", notes[4])
+        # a trace on a live target: each run stops a few instructions on - near enough
+        trace = [regs * 8 + f"\nstopped in <{f}+{n}>" for f, n in (("delay_us", 4), ("bitbang_byte", 58), ("delay_us", 8),
+                                                                   ("bitbang_byte", 62))]
+        rep = LG.tool_repeat(self.messages(agent(*[(step(x)[0], r) for x, r in zip("CDEF", trace)])))
+        self.assertEqual((rep.name, rep.times), ("bash", 4))
+        # not a loop: other files with nothing to say ("" after each), other files with their own text, a wait
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(*[(f"rm /tmp/a{x}.tmp", "") for x in "abcd"]))))
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(*[(f"cat src/m{x}.c", f"/* module {x} */ int {x}{x}(void);"
+                                                                 " " * 40) for x in "abcd"]))))
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(*[(f"sleep 30; tail -1 log{x}", regs) for x in "abcd"]))))
+        # something else in between breaks the run
+        self.assertIsNone(LG.tool_repeat(self.messages(agent(step("C"), step("D"), GREP, step("E")))))
+
     def test_the_prompt_gets_the_note_and_the_counts(self):
         svc = Server().service(LoopingEngine(Tok(), HEAD, BLOCK))
         seen = []

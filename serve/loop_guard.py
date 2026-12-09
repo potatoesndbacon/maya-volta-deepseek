@@ -27,6 +27,9 @@ and runs it again (GLM-5.3 ran two commands in turn 25 times over opencode, unti
                      all the same - come TOOL_REPS times among the last TOOL_WINDOW calls since the user's last
                      message?  Then tool_note() follows that result as a message of its own, for the model to read before it
                      answers (inside the tool's result GLM-5.3 ran the call a 4th time; as a message it moved on).
+                     A near repeat counts too: back to back, arguments a few characters apart, results alike
+                     (DeepSeek-V4.1 at 230K ran one gdb script 11 times over, renaming it bmp-stepD, bmp-stepE, ...
+                     each time, so no two calls were the same) - near_note() says what changed and that it is nothing.
     stops_short      ... and the conversation repeats itself (collapse): the same model ended its turn with talk about
                      its loop, or with what it had already said, and the agent stopped there.  Such an answer - one
                      that says nothing new - goes on (KEEP_NOTE, answered, not thought about), at most KEEP_MAX times
@@ -42,6 +45,7 @@ it on for that request when the server has it off).
 """
 from __future__ import annotations
 
+import difflib
 import functools
 import json
 import os
@@ -307,10 +311,20 @@ BLOCK_HEAT = 0.15       # each blocked attempt in one answer after the first: th
 BLOCK_HEAT_MAX = 1.5    # ... up to this (off its track: the same call again and again is the model's surest path)
 
 
+NEAR_DIFF = 12          # a near repeat: arguments this many characters apart at most ...
+NEAR_FRAC = 0.1         # ... and this share of their length at most ...
+NEAR_RESULT = 32        # ... with a result (its _gist) this long at least: "" after `rm a.tmp` then `rm b.tmp` is no loop
+NEAR_SAME = 0.97        # ... and results this alike (difflib ratio of the gists' first NEAR_SPAN characters): a debugger
+NEAR_SPAN = 8000        #     trace on a running target lands a few instructions apart each time (12-09: 0.98-0.998
+#                         in the loop, at most 0.95 between the session's earlier, different calls)
+
+
 class ToolRepeat(NamedTuple):
-    """The last tool call of a conversation that keeps coming back: `name`, `times` among the last TOOL_WINDOW."""
+    """The last tool call of a conversation that keeps coming back: `name`, `times` among the last TOOL_WINDOW.
+    `change`: for a near repeat (only its arguments' small change keeps the calls apart), that change, "old -> new"."""
     name: str
     times: int
+    change: str = ""
 
 
 def _same(v) -> str:
@@ -399,6 +413,63 @@ def _times_any(messages: list[dict], call: tuple) -> int:
     return sum(1 for x in _all_tool_calls(messages) if x == call)
 
 
+@functools.lru_cache(maxsize=1024)
+def _diff(a: str, b: str) -> tuple[int, str]:
+    """How many characters two arguments differ in, and the change itself ("bmp-stepD -> bmp-stepE", each side widened
+    to the word it sits in)."""
+    ops = [o for o in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if o[0] != "equal"]
+    n = sum(max(i2 - i1, j2 - j1) for _, i1, i2, j1, j2 in ops)
+    if not ops:
+        return 0, ""
+    w = re.compile(r"[\w.\-/]")
+
+    def widen(t, i, j):
+        while i > 0 and w.match(t[i - 1]):
+            i -= 1
+        while j < len(t) and w.match(t[j]):
+            j += 1
+        return t[i:j]
+    first = [(widen(a, i1, i2)[:60], widen(b, j1, j2)[:60]) for _, i1, i2, j1, j2 in ops]
+    same = all(x == first[0] for x in first)
+    tail = "" if same else " ..."
+    return n, f"{first[0][0]} -> {first[0][1]}{tail}"
+
+
+def near(x: tuple, c: tuple) -> bool:
+    """Calls x and c (name, arguments, result, gist) are one call made again: the same name, arguments at most
+    NEAR_DIFF characters (and NEAR_FRAC of their length) apart, and substantial results the same up to numbers, or
+    NEAR_SAME alike."""
+    if x[0] != c[0] or min(len(x[3]), len(c[3])) < NEAR_RESULT:
+        return False
+    if x[1] != c[1]:
+        if abs(len(x[1]) - len(c[1])) > NEAR_DIFF:
+            return False
+        n, _ = _diff(x[1], c[1])
+        if n > NEAR_DIFF or n > NEAR_FRAC * max(len(x[1]), len(c[1])):
+            return False
+    return x[3] == c[3] or _alike(x[3], c[3])
+
+
+@functools.lru_cache(maxsize=1024)
+def _alike(a: str, b: str) -> bool:
+    """Two results' gists are NEAR_SAME alike (their first NEAR_SPAN characters)."""
+    a, b = a[:NEAR_SPAN], b[:NEAR_SPAN]
+    if abs(len(a) - len(b)) > (1 - NEAR_SAME) * max(len(a), len(b)):
+        return False
+    m = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return m.quick_ratio() >= NEAR_SAME and m.ratio() >= NEAR_SAME
+
+
+def _near_run(window: list[tuple], c: tuple) -> int:
+    """How many calls in a row end the window that are near repeats (near) of the one before each: c's own run."""
+    run = 1
+    for i in range(len(window) - 1, 0, -1):
+        if not near(window[i - 1], window[i]):
+            break
+        run += 1
+    return run if window and window[-1] == c else 0
+
+
 def _times(window: list[tuple], c: tuple) -> int:
     """How often call c counts as made among `window`: with the same result - or, the calls just before it in a row
     (nothing else in between), with a result that differs only in numbers or garbled bytes (a check run again and
@@ -427,6 +498,10 @@ def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
         times = _times(calls[-TOOL_WINDOW:], calls[-1])
         if times >= TOOL_REPS:
             return ToolRepeat(str(calls[-1][0]), times)
+        if "sleep" not in calls[-1][1]:     # a near repeat (only small changes in the arguments): see near()
+            run = _near_run(calls, calls[-1])      # (all of it: the notes go on turning past TOOL_WINDOW)
+            if run >= TOOL_REPS:
+                return ToolRepeat(str(calls[-1][0]), run, _diff(calls[-2][1], calls[-1][1])[1] or "(none)")
     # (8T.4) the same call again and again over the conversation, whatever its results said and wherever the user's
     # own turns fall: a meta-tool whose error text changes never matches on the result, and one that a client wraps in
     # a user message resets the windowed count above.  Only consulted while the model is still in the tool loop (the
@@ -530,9 +605,31 @@ NOTES = (    # tool_note's wording, one after another: the same words each time 
 )
 
 
+NEAR_NOTES = (   # near_note's wording, one after another, then round again: a near repeat is never blocked
+    "[The server's loop guard, not the user: `{name}` has now run {times} times in a row with the same result, near "
+    "enough. The "
+    "only difference between the calls is `{change}`, and that changes nothing - this is the same call again. Do not "
+    "run it again. If you already have what you need, answer the user now; otherwise take a genuinely different step.]",
+    "[Loop guard (the server, not the user): that is the same call a {nth} time - renaming `{change}` does not make it "
+    "a new one, and its result has not really changed. If you meant to step back and summarize, do it now, in your "
+    "answer, with no tool call. Report what you found and what is still open.]",
+    "[Server loop guard: {times} runs of the same `{name}` (`{change}` is the only change). Stop calling it. Write "
+    "your answer to the user now: the findings so far, the remaining suspects, and what the user should check by "
+    "hand. Do not make another tool call in this answer unless it is a different command on a different target.]",
+)
+
+
+def _nth(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
 def tool_note(rep: ToolRepeat) -> str:
     """The message after the repeated call's result: plain words, as a user would write them, said to be the
-    server's - worded differently each time (NOTES, by how many runs; the last says a block comes next)."""
+    server's - worded differently each time (NOTES, by how many runs; the last says a block comes next).  A near
+    repeat (rep.change) gets NEAR_NOTES: what changed, that it is nothing, to answer now - every time, in turn."""
+    if rep.change:
+        k = max(rep.times - TOOL_REPS, 0) % len(NEAR_NOTES)
+        return NEAR_NOTES[k].format(name=rep.name, times=rep.times, nth=_nth(rep.times), change=rep.change)
     k = min(max(rep.times - TOOL_REPS, 0), len(NOTES) - 1)
     return NOTES[k].format(name=rep.name, times=rep.times)
 
