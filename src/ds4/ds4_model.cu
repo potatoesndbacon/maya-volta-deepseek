@@ -11,6 +11,12 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include <cuda_profiler_api.h>   // (Phase 8AL) cudaProfilerStart/Stop for the capture range
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#define DS4_HAVE_NVTX 1
+#else
+#define DS4_HAVE_NVTX 0
+#endif
 #include "ds4_model.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cpu_exl3.hpp"
@@ -87,6 +93,24 @@
 
 namespace strata::ds4 {
 namespace x3 = strata::kernels::exl3;
+
+// MAYA_DS4_NVTX=1: NVTX ranges around the decode round's host phases (verify's forward and pick, MARS, rollback, the
+// drafter's seeding, the draft) for nsys; without it no NVTX call is made
+struct NvRange {
+    static bool on() {
+        static const bool v = [] { const char* e = std::getenv("MAYA_DS4_NVTX"); return e != nullptr && *e == '1'; }();
+        return v;
+    }
+#if DS4_HAVE_NVTX
+    bool live = false;
+    explicit NvRange(const char* n) { if (on()) { nvtxRangePushA(n); live = true; } }
+    ~NvRange() { if (live) nvtxRangePop(); }
+#else
+    explicit NvRange(const char*) {}
+#endif
+    NvRange(const NvRange&) = delete;
+    NvRange& operator=(const NvRange&) = delete;
+};
 namespace kc = strata::kernels::cpu;
 namespace gf = strata::kernels::glmf;
 namespace gg = strata::ds4::gguf;
@@ -1152,6 +1176,15 @@ struct Model::Impl {
     bool prompt_par = false;          // the prompt path's chunks (a thread a GPU), as --tp / --threads asked
     unsigned win_seq = 0;             // the windows the threads ran (the hand-offs' seq)
     std::atomic<unsigned> win_now{0};   // (the last decode window's win_seq, for the copy threads)
+    // DS4_EG_LATE (bundle bit 8192): a threaded window's Engram rows asked for after its device threads are started
+    // (the first Engram layer is layer 1), not before - the ~0.25 ms of hashing and row-cache lookups beside the GPUs'
+    // first layers instead of ahead of them.  eg_late_win: the window that asks late (0: none); eg_ready_win: the last
+    // window whose rows are asked for - an Engram layer of window eg_late_win waits for it before eg_finish
+    std::atomic<unsigned> eg_late_win{0}, eg_ready_win{0};
+    static bool eg_late_on() {
+        static const bool v = [] { const char* e = ds4_env("DS4_EG_LATE"); return e == nullptr || *e == 0 || *e != '0'; }();
+        return v;
+    }
     // the chunked prompt path (threads mode): chunk tokens a pass, runs shorter than chunk_min in windows
     int chunk = 0, chunk_min = 512;
     static constexpr int kFlowChunkMin = 2;   // chunk_min with every device's layers on the flow (see load)
@@ -17355,7 +17388,11 @@ struct Model::Impl {
         dq_min_p = min_p;
         dq_seed = seed;
         dq_counter = counter;
-        const bool ok = draft_(y, out, conf, err, max_n, conf_min, cum_min, min_n);
+        bool ok;
+        {
+            NvRange nr("draft");
+            ok = draft_(y, out, conf, err, max_n, conf_min, cum_min, min_n);
+        }
         if (!ok) drafts_q = false;
         if (max_drafts > 0 && (int) out.size() > max_drafts) {
             out.resize((size_t) max_drafts);
@@ -18239,13 +18276,18 @@ struct Model::Impl {
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
         spec_win = true;
         const double tv = now_ms();
-        const bool ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        bool ok;
+        {
+            NvRange nr("v.forward");
+            ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        }
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
         Dev& hd = devs[(size_t) head_dev];
         cudaSetDevice(hd.id);
         int m = 0;
+        NvRange nr_pick("v.pick");
         // (penalties: row t counts the tokens up to its own position - y and the drafts before it, toks[0 .. p0 + 1 + t))
         if (temperature <= 0.0f) {
             strata::kernels::SamplerParams sp;
@@ -18292,7 +18334,11 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            relax_keep(hd.logits, n, drafts, temperature, p0 + 1, nullptr, m);
+            {
+                NvRange nr("v.relax");
+                relax_keep(hd.logits, n, drafts, temperature, p0 + 1, nullptr, m);
+            }
+            NvRange nr_bonus("v.bonus");
             next = m < n ? h_idx[m]
                          : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
                                       p0 + 1 + n);
@@ -18304,9 +18350,15 @@ struct Model::Impl {
         }
         drafts_q = false;
         post_on = par && host_par() && g.n_mtp > 0;
-        rollback(p0, T, m + 1);
+        {
+            NvRange nr("v.rollback");
+            rollback(p0, T, m + 1);
+        }
         post_on = false;
-        if (!seed_drafter(p0, m + 1, 0, err)) return false;
+        {
+            NvRange nr("v.seed");
+            if (!seed_drafter(p0, m + 1, 0, err)) return false;
+        }
         accepted = m;
         st.drafts_offered += n;
         st.drafts_accepted += m;
@@ -21814,23 +21866,34 @@ struct Model::Impl {
         // left of their reads by then is the window's Engram time
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
-        for (int li = 0; li < pk.eg_layers; ++li) {
-            EgBatch& b = *eg_win[(size_t) li];
-            if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
-            eg_issue(p0, T, li, nullptr, b);
+        const bool eg_late = par && pk.eg_layers > 0 && eg_late_on() && (gg::iq::bundle_mask & 8192u);
+        {
+            NvRange nr("f.engram");
+            for (int li = 0; li < pk.eg_layers; ++li) {
+                EgBatch& b = *eg_win[(size_t) li];
+                if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
+                if (!eg_late) eg_issue(p0, T, li, nullptr, b);
+            }
         }
         st.engram_ms += now_ms() - te;
         const int D = g.dim;
-        for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
-            std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
+        {
+            NvRange nr("f.emb");
+            for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
+                std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
+        }
         wplan.nrow = 0;
-        plan_window(p0, T, wplan);
-        if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
+        {
+            NvRange nr("f.plan");
+            plan_window(p0, T, wplan);
+            if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
+        }
         prof_window = prof_on && T == 1;
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
-            if (!forward_par(p0, T, err)) return false;
+            NvRange nr("f.par");
+            if (!forward_par(p0, T, err, eg_late)) return false;
         } else if (!forward_serial(p0, T, err)) return false;
         st.layer_ms += now_ms() - tl;
         for (auto& b : eg_win)
@@ -21908,15 +21971,24 @@ struct Model::Impl {
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)
-    bool forward_par(int64_t p0, int T, std::string& err) {
+    bool forward_par(int64_t p0, int T, std::string& err, bool eg_late = false) {
         wplan.win = ++win_seq;
+        if (wplan.win == 0) wplan.win = ++win_seq;   // (0 is eg_late_win's none)
         win_now.store(wplan.win, std::memory_order_release);
+        if (eg_late) eg_late_win.store(wplan.win, std::memory_order_release);   // (before the threads see the window)
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
                 std::string e;
                 if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
             });
+        if (eg_late) {   // (the threads are enqueuing the first layers meanwhile; the Engram layers wait for this)
+            NvRange nr("f.engram_late");
+            const double te = now_ms();
+            for (int li = 0; li < pk.eg_layers; ++li) eg_issue(p0, T, li, nullptr, *eg_win[(size_t) li]);
+            st.engram_ms += now_ms() - te;
+            eg_ready_win.store(wplan.win, std::memory_order_release);
+        }
         for (auto& w : workers) w->wait();
         for (const std::string& e : errs)
             if (!e.empty()) {
@@ -21944,6 +22016,7 @@ struct Model::Impl {
     }
 
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        NvRange nr_rd("run_dev");
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
@@ -22682,6 +22755,8 @@ struct Model::Impl {
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
             const size_t per = (size_t) cols * (ehd + ehd / 32);
+            if (wp.win != 0 && eg_late_win.load(std::memory_order_acquire) == wp.win)   // (DS4_EG_LATE: asked for now)
+                while (eg_ready_win.load(std::memory_order_acquire) != wp.win) std::this_thread::yield();
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
             for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
