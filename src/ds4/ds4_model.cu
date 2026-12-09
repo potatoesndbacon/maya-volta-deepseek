@@ -1176,13 +1176,16 @@ struct Model::Impl {
     bool prompt_par = false;          // the prompt path's chunks (a thread a GPU), as --tp / --threads asked
     unsigned win_seq = 0;             // the windows the threads ran (the hand-offs' seq)
     std::atomic<unsigned> win_now{0};   // (the last decode window's win_seq, for the copy threads)
-    // DS4_EG_LATE (bundle bit 8192): a threaded window's Engram rows asked for after its device threads are started
-    // (the first Engram layer is layer 1), not before - the ~0.25 ms of hashing and row-cache lookups beside the GPUs'
-    // first layers instead of ahead of them.  eg_late_win: the window that asks late (0: none); eg_ready_win: the last
-    // window whose rows are asked for - an Engram layer of window eg_late_win waits for it before eg_finish
+    // DS4_EG_LATE=1 (and bundle bit 8192; off by default): a threaded window's Engram rows asked for after its device
+    // threads are started, not before.  Measured 2026-12-09 (4x V100S TP4, the Engram tables on NVMe): no gain - greedy
+    // +0.20 % [-0.31, +0.68] in one process, tokens identical.  The ~0.25 ms of issue before the first launch is not what
+    // the GPUs wait on: layer 1 waits for the rows' reads themselves (the 135 GB of tables are read off the SSD; ~0.35
+    // gaps of ~0.3 ms a window right before layer 1's 6 KB row upload), and asking later only moves that wait.
+    // eg_late_win: the window that asks late (0: none); eg_ready_win: the last window whose rows are asked for - an
+    // Engram layer of window eg_late_win waits for it before eg_finish
     std::atomic<unsigned> eg_late_win{0}, eg_ready_win{0};
     static bool eg_late_on() {
-        static const bool v = [] { const char* e = ds4_env("DS4_EG_LATE"); return e == nullptr || *e == 0 || *e != '0'; }();
+        static const bool v = [] { const char* e = ds4_env("DS4_EG_LATE"); return e != nullptr && *e == '1'; }();
         return v;
     }
     // the chunked prompt path (threads mode): chunk tokens a pass, runs shorter than chunk_min in windows
