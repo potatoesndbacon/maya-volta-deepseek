@@ -217,12 +217,28 @@ On four V100-SXM2 32 GB cards (TP4, 1214 UD-IQ2_XXS) this fork answered with gar
 Maya 1.1.60 got 12 of 12. The decode window's position was read from a small GPU buffer instead of being passed to each kernel, in
 preparation for CUDA graphs that this fork never captures. The position is passed from the host again, as upstream 1.1.60 does. With
 that, u/culyun measured 12 of 12 sanity prompts and 9 of 9 needles at 1K to 6K tokens, and 3 of 3 needles at 114K.
-Those numbers are for u/culyun's patch; the version here also removes the leftover buffer code, and has been built but not yet run.
+Those numbers are for u/culyun's patch; the version here also removes the leftover buffer code. It has since run on four PCIe V100S
+(TP4, 18 December): right answers, 3 of 3 needles at about 30K tokens, and 78.2 tok/s against 80.3 for the build before it, which is
+within the variation between separate runs.
 
 Why the GPU buffer gives wrong positions on those cards is not known; the PCIe V100S cards these builds run on did not show it. Reading
 the code also showed that a layer-split or single-GPU run without `--threads` never filled that buffer. The buffer is gone, so that
 case is closed too. If an older build of this fork gave you garbage, update and start with empty saved conversations
 (`MAYA_DS4_SLOT_DIR`).
+
+## Prompt chunk: 2048 in the recorded settings (18 December 2026)
+
+`fork-package/production-settings.json` now has `--prefill-chunk 2048` instead of 1024. Measured on four V100S at 150 W, 1214 UD-IQ2_XXS,
+with most experts in system RAM:
+
+| | 1024 | 2048 |
+|---|---:|---:|
+| A 32,753-token prompt, alone | 28.3 s | 21.3 s |
+| Decode (24 requests) | 84.2 tok/s | 80.3 tok/s |
+| A ~26K prompt beside a generating chat (average of 5) | 58 s | 39 s |
+| That chat's longest pause (median / worst of 5) | 2.6 / 4.2 s | 3.8 / 6.0 s |
+
+The decode gap is about the size of the variation between separate runs. Use 1024 if steady output beside long prompts matters more.
 
 ## Context-length performance snapshot
 

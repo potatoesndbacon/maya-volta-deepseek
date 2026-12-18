@@ -21,7 +21,7 @@
     "--dspark-conf",
     "0.5",
     "--prefill-chunk",
-    "1024",
+    "2048",
     "--vision",
     "on"
   ],
