@@ -1855,11 +1855,18 @@ maps the pins, such as `DS4_DOWN_ZC=16`). At load, one expert of every format is
 with the host's own cut; a difference, or a missing pin, turns it off and the log says why. The slots come out of the
 room for experts: 36 of them cost 56 resident experts of 9,735 on four 32 GB cards.
 
-Four V100S, DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS: see the branch's commit message for the paired numbers.
+With `MAYA_DS4_GPU_MISS_NOWAIT=1` a layer whose every expert outside VRAM can be pulled, in a window with a slot for every
+pick, no longer waits for the CPU's (empty) answer. The host may then lag the GPUs, so a window starts only when the
+mailbox has room for it and the cache moves experts only once the host has caught up.
+
+Four V100S, DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, blocks of 16 windows taking turns inside one engine: the pull takes
+5.3% off a chat's verify windows (3.9% at one row, 6 to 8% at 2 to 6), 1 to 2.6% at one row once the expert cache has
+warmed to the text; not waiting takes another 1.2% (+- 0.2) at one row. Perplexity is the same within its placement noise.
 
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_GPU_MISS` | `0` | the scratch slots a GPU (`36` = six tokens of six experts, none of them in VRAM); `0`: the CPU lane as before |
+| `MAYA_DS4_GPU_MISS_NOWAIT` | `0` | `1`: no wait for the CPU lane where it has nothing to answer |
 | `MAYA_DS4_GPU_MISS_BLOCKS` | `160` | the pulling kernel's blocks |
 
 ## DeepSeek: integrated GPUs

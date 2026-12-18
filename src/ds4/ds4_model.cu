@@ -1175,6 +1175,7 @@ constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window p
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
+    bool no_lane[kMaxL] = {};   // (DS4_GPU_MISS_NOWAIT) every pick the layer can make is the GPUs' own: no CPU answer
     bool par = false, async = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
@@ -1831,9 +1832,14 @@ struct Model::Impl {
     // by the GPUs - each member its own slice - into scratch slots and computed there, not on the CPU lane
     // (miss_fetch_kernel).  Both sides list a window's misses from the same table in the same order (miss_list), so the
     // host leaves out just the picks the GPUs take.  The host still counts every pick (heat, the cache's next moves).
+    // DS4_GPU_MISS_NOWAIT=1: a layer whose every expert outside VRAM has a pinned copy, with slots for every pick of the
+    // window, needs no answer from the CPU: no wait and no read of the (empty) answer.  The host may then lag the GPUs,
+    // so a window starts only when the mailbox has room for it, and the cache moves only when the host has caught up.
     const int miss_cap_env = std::max(0, std::min(kWin * kPicks, (int) env_f("MAYA_DS4_GPU_MISS", 0.0f)));
+    const bool miss_nowait_env = env_f("MAYA_DS4_GPU_MISS_NOWAIT", 0.0f) != 0.0f;
     const int miss_blocks = std::max(1, (int) env_f("MAYA_DS4_GPU_MISS_BLOCKS", 160.0f));
     bool miss_on = false;
+    unsigned miss_last = 0;   // the last request whose answer nobody waits for
     unsigned long long miss_addr(const Layer& l, int e) const {
         if (l.slot[(size_t) e] >= 0 || l.ram.empty() || l.ram[(size_t) e] < 0) return 0ull;
         return (unsigned long long) ram_part[(size_t) l.ram[(size_t) e]][0];
@@ -1862,6 +1868,28 @@ struct Model::Impl {
                 if (j == m && m < miss_cap_env) out[m++] = e;
             }
         return m;
+    }
+    bool miss_covers(const Layer& l, int T) const {
+        if (!miss_on || !miss_nowait_env || l.miss_host.empty() || T * l.k_exp > miss_cap_env) return false;
+        int bad = 0;
+        for (int e = 0; e < l.n_exp; ++e) bad += l.slot[(size_t) e] < 0 && l.miss_host[(size_t) e] == 0ull;
+        return bad == 0;
+    }
+    void miss_wait_host(unsigned upto) const {   // until the host has answered request `upto`
+        const double t0 = now_ms();   // (bounded: after a window that failed midway its requests never come)
+        while ((int) (upto - *(volatile unsigned*) lane_done) > 0 && now_ms() - t0 < 5000.0) cpu_relax();
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+    // before a window's `n` requests are numbered: their mailbox slots free (only when something did not wait)
+    void miss_room(int n) const {
+        if (miss_last == 0 || lane_done == nullptr) return;
+        const unsigned last = seq_issued + (unsigned) n - (unsigned) kRing;
+        const unsigned upto = (int) (last - miss_last) > 0 ? miss_last : last;
+        if ((int) upto > 0) miss_wait_host(upto);
+    }
+    void miss_drain() {
+        if (miss_last != 0 && lane_done != nullptr) miss_wait_host(miss_last);
+        miss_last = 0;
     }
     MissFetch miss_args(const Layer& l0, const Layer& x, const Dev& d, int T) const {
         MissFetch a{};
@@ -1892,6 +1920,7 @@ struct Model::Impl {
             return true;
         };
         if (!copy_mode || NH != 1 || !cp_dma) return no("the experts outside VRAM are not pinned copies");
+        if (g.nl + g.n_mtp + 4 > kRing) return no("more layers than mailbox slots");
         for (const uint8_t* c : ram_chunks)
             for (const Dev& d : devs) {
                 void* p = nullptr;
@@ -1956,8 +1985,9 @@ struct Model::Impl {
         }
         miss_on = n_tab > 0;
         std::fprintf(stderr, "ds4: DS4_GPU_MISS: the GPUs pull a missed expert from pinned RAM themselves: %d layers, %d slots "
-                             "a GPU (%.0f MiB on CUDA%d), %d format checks passed\n",
-                     n_tab, miss_cap_env, (double) miss_cap_env * (double) devs[0].miss_stride / 1048576.0, devs[0].id, n_chk);
+                             "a GPU (%.0f MiB on CUDA%d), %d format checks passed%s\n",
+                     n_tab, miss_cap_env, (double) miss_cap_env * (double) devs[0].miss_stride / 1048576.0, devs[0].id, n_chk,
+                     miss_nowait_env ? "; no wait for the CPU where it has nothing to answer" : "");
         return true;
     }
     std::atomic<int> layer_of[kRing];
@@ -13149,6 +13179,7 @@ struct Model::Impl {
         tick_jobs.clear();
     }
     void cache_tick(int T) {
+        miss_drain();
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -13230,6 +13261,7 @@ struct Model::Impl {
     // the swaps under way waited for and switched in: before a run of chunks lends the tail its slots (a swap's copy
     // into the spare slot, or out of the slot it frees, must not meet the run's buffers there)
     void cache_drain() {
+        miss_drain();
         if (!o.expert_cache || cache_ths.empty()) return;
         for (;;) {
             {
@@ -18000,11 +18032,13 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         WinPlan dp;
         dp.async = !sync_decode && T <= async_max_t;
+        miss_room(g.n_mtp);
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
+            if ((dp.no_lane[il] = miss_covers(L[(size_t) il], T))) miss_last = seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
         const std::vector<int>& hg = groups[(size_t) devs[(size_t) head_dev].grp].mem;
@@ -18101,11 +18135,13 @@ struct Model::Impl {
         init_pre(d.pre, T, d.st);
         WinPlan dp;   // (window attention alone: the mailbox seqs)
         dp.async = !sync_decode && T <= async_max_t;
+        miss_room(g.n_mtp);
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
+            if ((dp.no_lane[il] = miss_covers(L[(size_t) il], T))) miss_last = seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
         const size_t hs = (size_t) T * H * D, rs = (size_t) g.win * g.hd;
@@ -18444,11 +18480,13 @@ struct Model::Impl {
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
+        miss_room(g.n_mtp);
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
+            if ((dp.no_lane[il] = miss_covers(L[(size_t) il], NR))) miss_last = seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
         int cur = d_dev;   // the device the blocks' rows are on
@@ -22491,6 +22529,7 @@ struct Model::Impl {
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
         wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
+        if (wp.async) miss_room(g.nl);
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
@@ -22513,8 +22552,10 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             wp.seq[il] = 0;
+            wp.no_lane[il] = false;
             if (wp.async && !host_free(l)) {
                 wp.seq[il] = ++seq_issued;
+                if ((wp.no_lane[il] = miss_covers(l, T))) miss_last = seq_issued;
                 layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
             }
         }
@@ -23767,6 +23808,7 @@ struct Model::Impl {
                 err = "the missed experts' fetch did not go in";
                 return false;
             }
+            const bool no_lane = miss_on && sq != 0 && wp.no_lane[l.il];
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
@@ -23779,8 +23821,8 @@ struct Model::Impl {
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;
             if (T == 1 && moe_token_path) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
-                const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
-                if (zc_nowait && !zc_nowait_seen.exchange(true))
+                const bool zc_nowait = no_lane || (lc >= 0 && ln_zc_nowait && zc_layer_full(l));
+                if (zc_nowait && !no_lane && !zc_nowait_seen.exchange(true))
                     std::fprintf(stderr, "ds4: PCIe lane: layer %d has every non-VRAM expert pinned - no CPU response wait\n",
                                  l.il);
                 x3::MoeArgs ma;
@@ -23867,15 +23909,15 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = lead && !no_lane ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
-                if ((lead || lane_m) && lane_picks != nullptr) {
+                wa.cpu_flag = lead && !no_lane ? resps[slot].cpu : nullptr;
+                if ((lead || lane_m) && !no_lane && lane_picks != nullptr) {
                     wa.cpu_picks = lane_pick_member(slot, mi);
                     wa.cpu_pick_stride = (size_t) D;
                     wa.cpu_pmask = resps[slot].pmask;
                 }
-                wa.wait_ptr = lead || lane_m ? &resps[slot].seq : nullptr;
+                wa.wait_ptr = (lead || lane_m) && !no_lane ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
                 wa.x = d.x;
                 wa.x_stride = (size_t) D;
