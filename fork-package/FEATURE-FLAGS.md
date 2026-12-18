@@ -1,7 +1,7 @@
 # Feature flags and production state
 
 Compared against official v1.1.60 `8b0a449c599fbb370a1dcc0979ae7c84d4310529`. The values in use were read from the live
-engine on 14 December 2026 ([`production-settings.json`](production-settings.json)). Unset means not configured.
+engine on 14 December 2026, the settings file again on 18 December ([`production-settings.json`](production-settings.json)). Unset means not configured.
 [`FLAG-OCCURRENCES.md`](FLAG-OCCURRENCES.md) gives the source lines. Some are upstream settings, not additions here.
 
 ## Added 9-14 December 2026
@@ -89,6 +89,6 @@ These names are not in `FLAG-OCCURRENCES.md` or the package's patch yet.
 Upstream settings in use include `MAYA_DS4_HC_FUSE=2`, `MAYA_DS4_ROUTE_FUSE=2`, `MAYA_DS4_DECODE_TRIM=15`, `DS4_IQ_RP=4`,
 `DS4_IQ_AHEAD=1`, `DS4_TP_GGUF_UNEVEN=1` and `DS4_DRAFT_COST=1`.
 
-The engine in use (`fc506346...`, built 2026-12-14 from `503b50d4`) runs TP4 with two serving slots of 524,288 tokens, a
-UD-IQ2_XXS pack with the D1 drafter, prefill chunk 1024, DSpark at confidence 0.5, vision on, and four V100S at 150 W.
+The engine in use (`9d1c09d1...`, built 2026-12-18, source `007a9c1f`) runs TP4 with two serving slots of 524,288 tokens, a
+UD-IQ2_XXS pack with the D1 drafter, prefill chunk 2048, DSpark at confidence 0.7, vision on, and four V100S at 150 W.
 These are choices for one machine, not defaults.

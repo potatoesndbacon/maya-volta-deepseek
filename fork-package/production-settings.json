@@ -1,6 +1,6 @@
 {
-  "capture": "read from the live engine process on 2026-12-14; filtered to DS4_/STRATA_/MAYA_ names, a STRATA_ name left out where its MAYA_ name has the same value; host paths left out; the two MAYA_DS4_GPU_MISS settings added 2026-12-18 (source 007a9c1f or newer)",
-  "engine_sha256": "fc506346e396231c3ba48427dd1a59aac3c5e3a77c8e7a45298c4f61a54c8351",
+  "capture": "read from the live engine process on 2026-12-18 (source 007a9c1f); filtered to DS4_/STRATA_/MAYA_ names, a STRATA_ name left out where its MAYA_ name has the same value; host paths left out; the optional Unbound adapter and the log-only DS4_FLAT_TRACE left out",
+  "engine_sha256": "9d1c09d1961caf0e26e050f0c257d9108d66e356be04c670d1b947d90ab04d36",
   "args": [
     "--pack",
     "<the UD-IQ2_XXS pack with the D1 drafter>",
@@ -19,7 +19,7 @@
     "--parallel",
     "2",
     "--dspark-conf",
-    "0.5",
+    "0.7",
     "--prefill-chunk",
     "2048",
     "--vision",
@@ -62,6 +62,7 @@
     "MAYA_DS4_DN_TP4": "1",
     "MAYA_DS4_DRAFT_TP": "1",
     "MAYA_DS4_DSPARK_CUM": "0.35",
+    "MAYA_DS4_FLAT_GUARD": "0.1",
     "MAYA_DS4_GPU_MISS": "36",
     "MAYA_DS4_GPU_MISS_NOWAIT": "1",
     "MAYA_DS4_GROUP_FAST": "1",
