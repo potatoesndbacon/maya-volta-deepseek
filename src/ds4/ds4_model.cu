@@ -1246,6 +1246,12 @@ struct Model::Impl {
     }
     // the chunked prompt path (threads mode): chunk tokens a pass, runs shorter than chunk_min in windows
     int chunk = 0, chunk_min = 512;
+    // DS4_CHUNK_MIN_LONG=<n> (opt-in): past 128K tokens of context, runs of n tokens and more take the chunked path
+    // (windows cost more a token there, a chunk's fixed part less); 0: chunk_min everywhere
+    int chunk_min_long = (int) env_f("DS4_CHUNK_MIN_LONG", 0.0f);
+    int chunk_min_now() const {
+        return chunk_min_long > 0 && pos >= 131072 ? std::min(chunk_min, std::max(2, chunk_min_long)) : chunk_min;
+    }
     static constexpr int kFlowChunkMin = 2;   // chunk_min with every device's layers on the flow (see load)
     // --prefill-chunk at most (route() runs in kVlRows-row slabs).  The default stays kVlRows: a 16384-token chunk
     // reads a 16K prompt's experts once instead of twice (V100: 461.8 -> 321.3 s, 736 -> 506 GB read) but its buffers
@@ -24836,7 +24842,7 @@ bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, in
     p.pm.last = -1;
     p.halted = false;
     p.fed_n = n;
-    if (p.chunk > 0 && n >= p.chunk_min) {   // a long run - or one the flow could take, if it is the faster path here
+    if (p.chunk > 0 && n >= p.chunk_min_now()) {   // a long run - or one the flow could take, if it is the faster path here
         const double t0 = now_ms();   // (every row's logits (tests): the chunked path, which keeps them all)
         const bool ok = logits_rows > kWin || p.pick_path(n) ? p.forward_chunks(tokens, n, logits_rows, err, -1, nullptr, 0, 0, after)
                                                              : p.feed_windows(tokens, n, logits_rows, err);
@@ -24853,7 +24859,7 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
     p.halted = false;
     p.fed_n = n;
     const double t0 = now_ms();
-    if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && p.pick_path(n)) {   // (the last token rides along; its layers
+    if (n >= 2 && p.chunk > 0 && n >= p.chunk_min_now() && p.pick_path(n)) {   // (the last token rides along; its layers
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot);   // keep the state before it)
         if (ok) p.path_done(now_ms() - t0);
         return ok;
@@ -24880,7 +24886,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     p.halted = false;
     p.fed_n = n;
     const double t0 = now_ms();
-    if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && inner.size() + 1 <= (size_t) kSnapN && p.pick_path(n)) {
+    if (n >= 2 && p.chunk > 0 && n >= p.chunk_min_now() && inner.size() + 1 <= (size_t) kSnapN && p.pick_path(n)) {
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot, nullptr, 0, 0, 0, &inner);
         if (ok) p.path_done(now_ms() - t0);
         return ok;
@@ -24917,7 +24923,7 @@ bool Model::feed_plan(int n, int logits_rows, int slot, FeedPlan& plan) {
     if (!feed_release(e0)) return false;   //  experts where they are; a failure fails the read that follows)
     // (the path feed() / feed_mark() would take: windows - or every row's logits - stay one call; then the flow's
     //  chunks, two or more of them)
-    if (p.lend_broken || p.chunk <= 0 || n < std::max(2, p.chunk_min) || logits_rows > kWin) return false;
+    if (p.lend_broken || p.chunk <= 0 || n < std::max(2, p.chunk_min_now()) || logits_rows > kWin) return false;
     const bool flow = p.pick_path(n);
     p.pm.last = -1;   // (no path_done for a read in parts: its parts' times are not one call's)
     if (!flow) return false;

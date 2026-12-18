@@ -2347,3 +2347,21 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_HIP_ALLOW_ROCM6` | unset (ROCm 6 refused) | `1`: the setup goes on with a ROCm 6.x, with a warning (untested: the build or the engine may fail); the build then takes hipBLAS 2's `HIPBLAS_V2` API and leaves out `hipblasSetWorkspace`, which hipBLAS 2 does not have |
+
+## DeepSeek: short reads in a long conversation (opt-in)
+
+A read of fewer than 512 tokens goes through windows of 16 rows. Past 128K tokens of context a window costs more a token, and the
+chunked path's fixed part costs less, so the chunked path wins much earlier. With `DS4_CHUNK_MIN_LONG=<n>`, reads of `n` tokens and
+more take the chunked path once the conversation holds 131,072 tokens; shorter conversations keep the 512.
+
+Four V100S (TP4, 150 W), 1214 UD-IQ2_XXS, one conversation of 168K tokens, follow-ups in turn with and without, in one engine:
+
+| follow-up | windows | `DS4_CHUNK_MIN_LONG=128` |
+|---|---:|---:|
+| 100-180 tokens | 6.2 ms a token | 5.4 |
+| 180-300 tokens | 6.2 ms a token | 4.2 |
+| 300-600 tokens | 5.5 ms a token | 3.3 |
+
+| Setting | Default | |
+|---|---|---|
+| `DS4_CHUNK_MIN_LONG` | `0` | the shortest read for the chunked path past 128K tokens of context; `0`: 512 everywhere |
