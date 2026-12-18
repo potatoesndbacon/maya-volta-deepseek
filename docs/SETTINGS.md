@@ -1842,6 +1842,26 @@ are taken from its own node first.
 | `MAYA_DS4_COPY_HUGETLB` | on when the reserved pool holds every copy | `0`: the ordinary arena; `1`: from the pool as far as it goes, the rest ordinary (a line says when it ran out) |
 | `MAYA_DS4_COPY_PIN_RO` | off | `1`: the copies pinned read-only (`cudaHostRegisterReadOnly`; the GPUs only read them), where every GPU takes it - a GeForce does not, and the log says so |
 
+## DeepSeek: missed experts pulled by the GPUs (opt-in)
+
+A routed expert that VRAM does not hold is normally computed by the CPU lane while every GPU of a tensor-parallel group
+waits. With `MAYA_DS4_GPU_MISS=<slots>` each GPU reads its own slice of that expert straight out of the pinned RAM copy
+(a kernel over mapped memory), into one of `<slots>` scratch slots, and computes it like any VRAM expert. The CPU lane
+still counts the pick, so the expert cache moves the same experts as before. A window with more distinct misses than
+slots leaves the rest to the CPU lane.
+
+It needs a GGUF pack whose experts outside VRAM are copied to RAM and pinned (`--mmap-experts off`, and a setting that
+maps the pins, such as `DS4_DOWN_ZC=16`). At load, one expert of every format is pulled on every GPU and compared byte for byte
+with the host's own cut; a difference, or a missing pin, turns it off and the log says why. The slots come out of the
+room for experts: 36 of them cost 56 resident experts of 9,735 on four 32 GB cards.
+
+Four V100S, DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS: see the branch's commit message for the paired numbers.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_DS4_GPU_MISS` | `0` | the scratch slots a GPU (`36` = six tokens of six experts, none of them in VRAM); `0`: the CPU lane as before |
+| `MAYA_DS4_GPU_MISS_BLOCKS` | `160` | the pulling kernel's blocks |
+
 ## DeepSeek: integrated GPUs
 
 An integrated GPU's memory is the PC's RAM. `--mmap-experts auto` no longer copies the CPU lane's experts into RAM
