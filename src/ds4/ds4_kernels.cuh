@@ -472,6 +472,20 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
                    const unsigned* host_done = nullptr);
+/// (DS4_GPU_MISS) after the routing: the window's picks whose experts are in pinned RAM, pulled by the GPU into scratch
+/// slots (a member's own rows / columns of each matrix) and put into the plan.  See miss_fetch_kernel.
+struct MissFetch {
+    const unsigned long long* htab;   // device [n_exp]: the pinned copy's address, 0: in VRAM or no copy
+    const int* idx;                   // [T][kPicks]
+    const float* w;                   // [T][kPicks]; 0: a dropped pick
+    unsigned long long* plan_ptr;     // [T][kPicks]
+    uint8_t* scratch;
+    size_t stride;
+    size_t src[3], dst[3];            // gate, up, down: offsets in the copy and in the slot
+    size_t gu_bytes, down_pitch, down_width;
+    int rows, T, k, cap;
+};
+bool miss_fetch(const MissFetch& a, int blocks, cudaStream_t s);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);

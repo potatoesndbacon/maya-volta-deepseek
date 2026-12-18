@@ -3373,6 +3373,74 @@ __global__ void __launch_bounds__(kZcWarps * 32) gather_cols_zc_kernel(const uin
     }
 }
 
+// (DS4_GPU_MISS) a window's picks that are not in VRAM but in pinned RAM: each distinct one (in pick order, the first
+// `cap`) pulled by the GPU itself into scratch slot j, its own rows / columns, and the plan pointed there - so the expert
+// kernels take it as a VRAM one.  The host makes the same list from the same table (miss_list) and leaves those picks out
+// of the CPU lane.  htab[e]: the copy's address, 0 for an expert in VRAM or without a pinned copy.
+constexpr int kMissWarps = 4, kMissPiece = 2048;
+__device__ __forceinline__ void miss_copy(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int width,
+                                          uint8_t* buf, int lane) {
+    const uintptr_t s = (uintptr_t) src, a = s & ~(uintptr_t) 15;
+    const int off = (int) (s - a);
+    const uint4* g = reinterpret_cast<const uint4*>(a);
+    if (off == 0 && ((uintptr_t) dst & 15) == 0 && (width & 15) == 0) {
+        for (int i = lane; i < width / 16; i += 32) reinterpret_cast<uint4*>(dst)[i] = g[i];
+        return;
+    }
+    const int nv = (off + width + 15) / 16;
+    uint4* b = reinterpret_cast<uint4*>(buf);
+    for (int i = lane; i < nv; i += 32) b[i] = g[i];
+    __syncwarp();
+    if (((off | width) & 1) == 0 && ((uintptr_t) dst & 1) == 0) {
+        for (int i = lane; i < width / 2; i += 32)
+            reinterpret_cast<uint16_t*>(dst)[i] = *reinterpret_cast<const uint16_t*>(buf + off + 2 * i);
+    } else {
+        for (int i = lane; i < width; i += 32) dst[i] = buf[off + i];
+    }
+    __syncwarp();
+}
+__global__ void __launch_bounds__(kMissWarps * 32) miss_fetch_kernel(const MissFetch a) {
+    __shared__ __align__(16) uint8_t buf[kMissWarps][kMissPiece + 32];
+    __shared__ unsigned long long src[kWin * kPicks];
+    __shared__ int n;
+    if (threadIdx.x == 0) {
+        int ids[kWin * kPicks], m = 0;
+        for (int t = 0; t < a.T; ++t)
+            for (int i = 0; i < a.k; ++i) {
+                const int q = t * kPicks + i, e = a.idx[q];
+                const unsigned long long h = a.htab[e];
+                if (h == 0ull || a.w[q] == 0.0f) continue;
+                int j = 0;
+                while (j < m && ids[j] != e) ++j;
+                if (j == m) {
+                    if (m >= a.cap) continue;
+                    ids[m] = e;
+                    src[m++] = h;
+                }
+                if (blockIdx.x == 0) a.plan_ptr[q] = (unsigned long long) (a.scratch + (size_t) j * a.stride);
+            }
+        n = m;
+    }
+    __syncthreads();
+    if (n == 0) return;
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int np = (int) ((a.gu_bytes + kMissPiece - 1) / kMissPiece), per = 2 * np + a.rows;
+    for (int q = blockIdx.x * kMissWarps + w; q < n * per; q += gridDim.x * kMissWarps) {
+        const int j = q / per, r = q % per;
+        const uint8_t* h = reinterpret_cast<const uint8_t*>(src[j]);
+        uint8_t* d = a.scratch + (size_t) j * a.stride;
+        if (r < 2 * np) {
+            const int m = r / np;
+            const size_t o = (size_t) (r % np) * kMissPiece;
+            miss_copy(h + a.src[m] + o, d + a.dst[m] + o, (int) (a.gu_bytes - o < kMissPiece ? a.gu_bytes - o : kMissPiece),
+                      buf[w], lane);
+        } else {
+            const size_t row = (size_t) (r - 2 * np);
+            miss_copy(h + a.src[2] + row * a.down_pitch, d + a.dst[2] + row * a.down_width, (int) a.down_width, buf[w], lane);
+        }
+    }
+}
+
 __global__ void combine_kernel(const float* __restrict__ ed, const float* __restrict__ cpu,
                                const float* __restrict__ sh, Combine cm, int dim, float* __restrict__ out) {
     pdl_wait();
@@ -5912,6 +5980,13 @@ bool gather_cols_zc(const uint8_t* src, size_t pitch, size_t col0, size_t width,
     if (rows <= 0 || width == 0) return true;
     if (width + 16 > (size_t) kZcRowMax) return false;
     gather_cols_zc_kernel<<<std::max(1, blocks), kZcWarps * 32, 0, s>>>(src, pitch, col0, width, rows, out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool miss_fetch(const MissFetch& a, int blocks, cudaStream_t s) {
+    if (a.T < 1 || a.T > kWin || a.k < 1 || a.k > kPicks || a.down_width == 0 || a.down_width > (size_t) kMissPiece)
+        return false;
+    miss_fetch_kernel<<<std::max(1, blocks), kMissWarps * 32, 0, s>>>(a);
     return cudaGetLastError() == cudaSuccess;
 }
 
