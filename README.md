@@ -281,6 +281,25 @@ The previous table (13 November, the 1017 weights, an older build) used the same
 now reads prompts 31 to 44% faster at 2K to 512K. Those engines had places of 1,048,576 tokens and also read a
 1,048,440-token prompt: 542.9 prefill and 68.3 decode alone. A pair of them decoded at 15.9 in aggregate; this README said 38.5 by mistake.
 
+### Estimate: the same table at a regular V100's memory speed
+
+**Calculated from the table above, not measured on V100 cards.** A V100S reads and writes its memory at 1,134 GB/s, a V100 at 900.
+A test build took that difference away with paced copies inside GPU memory, on the same four V100S cards at 150 W each. Reading then took
+13.1% longer at 8K tokens (used here for 2K and 8K) and 14.6% longer at 26K (used for 16K and up). Writing uses 19.2% longer, which
+is a calculated limit: the copies slowed writing by more than slower memory alone should, so the real loss is probably smaller. Not tested:
+prompts over 26K, two requests at once, and a V100's lower top core clock.
+
+| Prompt tokens | Concurrency 1 prefill | C1 decode | Concurrency 2 prefill A / B | C2 aggregate prefill | C2 decode A / B | C2 aggregate decode |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 2,048 | 923 | 97 | 878 / 464 | 906 | 29 / 61 | 58 |
+| 8,192 | 1,301 | 95 | 795 / 658 | 1,303 | 29 / 59 | 56 |
+| 16,384 | 1,397 | 110 | 769 / 697 | 1,386 | 28 / 59 | 55 |
+| 32,768 | 1,442 | 109 | 749 / 713 | 1,420 | 27 / 63 | 54 |
+| 65,536 | 1,434 | 104 | 726 / 708 | 1,412 | 27 / 61 | 54 |
+| 131,072 | 1,365 | 96 | 676 / 667 | 1,331 | 25 / 55 | 48 |
+| 262,144 | 1,208 | 93 | 597 / 593 | 1,185 | 22 / 55 | 44 |
+| 524,152 | 976 | 88 | 484 / 483 | 964 | 19 / 51 | 38 |
+
 ## Added an Undo Log: faster prefill for tail edits and repeated edits in context
 
 An undo log complements the slot prefix cache for tail edits and repeated prompt
