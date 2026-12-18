@@ -554,6 +554,25 @@ __device__ __forceinline__ float sub_dot(const Sub& s, const int4& xa, const int
     return v;
 }
 
+// down_kernel's, several tokens an expert (NE > 1): a type whose 32 values share one scale (IQ2_XXS: s0 == s1) takes one
+// integer chain - s0 * lo + s1 * hi is s0 * (lo + hi) exactly, so the same bits; -7..9% at 5 tokens on a V100S, and no
+// help at one token or in gate / up, which keep the two chains
+template <int T, bool ONE>
+__device__ __forceinline__ float sub_dot_dn(const Sub& s, const int4& xa, const int4& xb) {
+    if constexpr (ONE && T == kIQ2_XXS) {
+        int v = __dp4a(s.q[0], xa.x, 0);
+        v = __dp4a(s.q[1], xa.y, v);
+        v = __dp4a(s.q[2], xa.z, v);
+        v = __dp4a(s.q[3], xa.w, v);
+        v = __dp4a(s.q[4], xb.x, v);
+        v = __dp4a(s.q[5], xb.y, v);
+        v = __dp4a(s.q[6], xb.z, v);
+        v = __dp4a(s.q[7], xb.w, v);
+        return fmul_no_fma(s.d, (float) (s.s0 * v));
+    } else
+        return sub_dot<T>(s, xa, xb);
+}
+
 // values [8 p, 8 p + 8) of sub-block kb, as F32 (the prompt sets' tiles): ggml's dequantize_row_* values
 template <int T>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, float* w) {
@@ -1028,10 +1047,10 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
                             const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
                             const int4 ha = hp[0], hb = hp[1];
                             if (PAIR && odd)
-                                bd[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb),
+                                bd[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot_dn<T, (NE > 1)>(sd, ha, hb),
                                                         bd[i]);
                             else
-                                ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb),
+                                ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot_dn<T, (NE > 1)>(sd, ha, hb),
                                                         ad[i]);
                         }
                     if constexpr (PAIR) odd = !odd;
