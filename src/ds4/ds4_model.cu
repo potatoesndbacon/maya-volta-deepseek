@@ -659,7 +659,6 @@ struct Dev {
     bool q_fin_on = false;
     int q_fin_n = 0;
     Finish q_fin;
-    cudaEvent_t ix_go = nullptr, ix_done = nullptr;   // (DS4_INDEX_SIDE) the same two for the compressor and the indexer
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     // (the Monitor's map: the prompt chunks' buffers, out of scratch; of the weights, the copies a group's members
@@ -2025,14 +2024,6 @@ struct Model::Impl {
     static constexpr bool kHcStream = true;
 #endif
     int hc_stream = std::getenv("DS4_HC_STREAM") ? std::atoi(std::getenv("DS4_HC_STREAM")) : -1;
-    // DS4_INDEX_SIDE=1: a window's compressor and indexer (attn_sel: they read x and q's low-rank row only) on the
-    // device's second stream beside q's projection, its rotation and the window rows; the sparse attention waits for both.
-    // A window of one conversation, beside no other user of that stream (DS4_HC_FUSE).  The same launches, the same bits
-    const bool ix_side_env = env_f("MAYA_DS4_INDEX_SIDE", 0.0f) != 0.0f;
-    bool ix_side(const Layer& l, const WinPlan& wp, int T) const {
-        return ix_side_env && !l.mtp && wp.nrow == 0 && T <= kWin && l.ratio > 0 && (l.ix_src || l.kv_src) && hc_fuse &&
-               (T == 1 || hc_fuse_win);
-    }
     bool hc_side() const { return hc_stream < 0 ? kHcStream : hc_stream != 0; }
     // DS4_HC_MIX_SPLIT: a window's hc_mix and hc_split in one launch (hc_mix_split: the block that ends a token's mixes
     // runs its split - the same values, a launch fewer twice a layer).  1: where the two run on the layer's own stream,
@@ -4007,8 +3998,6 @@ struct Model::Impl {
             CK(cudaStreamCreateWithPriority(&d.st2, cudaStreamNonBlocking, greatest));
             CK(cudaEventCreateWithFlags(&d.hc_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.hc_done, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&d.ix_go, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&d.ix_done, cudaEventDisableTiming));
             {   // what other programs hold on it (this process: its context only, so far) - the plan below works around
                 // it, so the experts it would have held go to the CPU lane: said loudly, not only in the placement lines
                 size_t fr = 0, tot = 0;
@@ -23324,15 +23313,7 @@ struct Model::Impl {
         }
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
-        if (ix_side(l, wp, T)) {
-            CK(cudaStreamWaitEvent(d.st2, d.ix_go, 0));
-            std::swap(d.st, d.st2);   // (this device's window thread alone launches from them meanwhile)
-            const bool ok = attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv);
-            std::swap(d.st, d.st2);
-            if (!ok) return false;
-            CK(cudaEventRecord(d.ix_done, d.st2));
-            CK(cudaStreamWaitEvent(s, d.ix_done, 0));
-        } else if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv)) return false;
+        if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv)) return false;
         static const bool index_direct_gather = [] {
             const char* v = std::getenv("DS4_INDEX_DIRECT_GATHER");
             return v != nullptr && std::atoi(v) != 0;
@@ -23650,7 +23631,6 @@ struct Model::Impl {
             qrp.rows = T;
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
-        if (ix_side(l, wp, T)) CK(cudaEventRecord(d.ix_go, s));
         if (NHL > 0) {
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
             if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
