@@ -1,5 +1,5 @@
 {
-  "capture": "read from the live engine process on 2026-12-14; filtered to DS4_/STRATA_/MAYA_ names, a STRATA_ name left out where its MAYA_ name has the same value; host paths left out",
+  "capture": "read from the live engine process on 2026-12-14; filtered to DS4_/STRATA_/MAYA_ names, a STRATA_ name left out where its MAYA_ name has the same value; host paths left out; the two MAYA_DS4_GPU_MISS settings added 2026-12-18 (source 007a9c1f or newer)",
   "engine_sha256": "fc506346e396231c3ba48427dd1a59aac3c5e3a77c8e7a45298c4f61a54c8351",
   "args": [
     "--pack",
@@ -62,6 +62,8 @@
     "MAYA_DS4_DN_TP4": "1",
     "MAYA_DS4_DRAFT_TP": "1",
     "MAYA_DS4_DSPARK_CUM": "0.35",
+    "MAYA_DS4_GPU_MISS": "36",
+    "MAYA_DS4_GPU_MISS_NOWAIT": "1",
     "MAYA_DS4_GROUP_FAST": "1",
     "MAYA_DS4_HC_FUSE": "2",
     "MAYA_DS4_INDEX_FAST": "1",
