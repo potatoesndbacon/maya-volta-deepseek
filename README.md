@@ -242,38 +242,44 @@ The decode gap is about the size of the variation between separate runs. Use 102
 
 ## Context-length performance snapshot
 
-Measured on a Proxmox VM with a Epyc 7452, 110gb of memory on the VM, four 150 W Tesla V100S GPUs with P2P TP4 passed through, stock DSpark, greedy
-generation, and a 128-token output per request. The prompts were synthetic
-natural-language contexts with unique prefixes. Rates are tokens per second;
-each context/mode has one sample, so treat these as a workload snapshot rather
-than a general benchmark. The recorded run covers 2K through 1M contexts at
-2K, 8K, 16K, 32K, 64K, 128K, 256K, 512K, and 1,048,440 tokens.
+Measured on 18 December 2026 on a Proxmox VM: an EPYC 7452 (24 vCPUs), 93 GiB of RAM, four Tesla V100S at 150 W passed through, TP4
+with P2P, and the [recorded production settings](fork-package/production-settings.json) (two places of 524,288 tokens, prompt
+chunk 2048, DSpark drafts, the [Unbound adapter](#unbound-an-adapter-option-16-december-2026)). The server was the one in daily use; no other request ran during a
+measurement.
+
+The prompts are one short Python function repeated to the exact length, each with its own first line, then a request for a rate
+limiter. Output is 128 forced tokens, greedy, without thinking. Repeated code is easy for the drafter, so decode on your own work
+will usually be slower. Up to 32K each figure is the median of three samples; above that there is one sample.
 
 For the recorded two-card run, the CPU expert lane used about 88 GB of pinned
 host memory. A load completed once in 420 seconds; repeat loads were sensitive
 to memory pressure and model page cache. This is a measured workload constraint,
 not a universal minimum-RAM specification.
 
-For two simultaneous requests, each request's rate is shown as `A / B`, followed
-by the measured aggregate rate in parentheses. Aggregate rates use the elapsed
-pair-wide window and are not the sum of A and B.
+## Recorded numbers on Unsloth DeepSeek-V4.1-Flash-1214-GGUF UD-IQ2_XXS, Weights 165.3gb, Engrams Q5_K / 135.2gb
 
-## Recorded numbers on Unsloth DeepSeek-V4.1-Flash-1017-GGUF UD-IQ2_XXS, Weights 165.3gb, Engrams Q5_K / 135.2gb 
+Tokens per second. A is the request whose first token came first.
+
 | Prompt tokens | Concurrency 1 prefill | C1 decode | Concurrency 2 prefill A / B | C2 aggregate prefill | C2 decode A / B | C2 aggregate decode |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 2,048 | 725.6 | 111.3 | 506.4 / 333.8 | 666.6 | 31.3 / 64.2 | 62.6 |
-| 8,192 | 1,123.9 | 88.7 | 586.3 / 679.9 | 1,169.3 | 75.8 / 31.0 | 62.1 |
-| 16,384 | 1,211.9 | 92.7 | 702.2 / 647.7 | 1,293.1 | 33.2 / 69.1 | 66.5 |
-| 32,768 | 1,255.2 | 112.9 | 607.9 / 633.0 | 1,213.7 | 63.9 / 31.5 | 60.7 |
-| 65,536 | 1,225.2 | 107.1 | 614.7 / 601.8 | 1,202.0 | 28.7 / 69.8 | 57.4 |
-| 131,072 | 1,142.9 | 89.8 | 565.0 / 571.0 | 1,129.1 | 67.9 / 29.2 | 57.7 |
-| 262,144 | 1,004.8 | 77.0 | 496.6 / 493.7 | 986.6 | 23.8 / 60.1 | 47.6 |
-| 524,288 | 801.8 | 73.8 | 379.2 / 378.4 | 755.8 | 19.7 / 52.3 | 39.3 |
-| 1,048,440 | 542.9 | 68.3 | 257.2 / 257.9 | 514.1 | 63.1 / 67.4 | 38.5 |
+| 2,048 | 1,043.6 | 116.2 | 992.6 / 524.3 | 1,025.2 | 34.5 / 72.9 | 69.0 |
+| 8,192 | 1,471.8 | 113.6 | 898.8 / 744.6 | 1,474.0 | 34.3 / 70.5 | 67.0 |
+| 16,384 | 1,600.4 | 131.4 | 881.3 / 798.6 | 1,587.8 | 33.1 / 70.1 | 65.5 |
+| 32,768 | 1,652.0 | 129.8 | 858.8 / 816.8 | 1,627.3 | 32.4 / 75.3 | 64.7 |
+| 65,536 | 1,643.1 | 124.2 | 831.9 / 811.2 | 1,617.9 | 32.2 / 72.5 | 64.3 |
+| 131,072 | 1,564.7 | 114.7 | 774.4 / 764.1 | 1,525.8 | 30.0 / 66.1 | 57.7 |
+| 262,144 | 1,384.4 | 111.4 | 684.2 / 679.8 | 1,357.8 | 26.5 / 66.0 | 52.9 |
+| 524,152 | 1,118.7 | 104.9 | 554.8 / 553.1 | 1,104.4 | 22.4 / 60.7 | 44.8 |
 
-The two-request test used expert placement that differed from the one-slot setup. 
-Prefill aggregation spans the first request start through the later first output. 
-Decode aggregation spans the first output through the later completion, so overlap and queue time affect both aggregates.
+524,152 is the longest prompt that leaves room for 128 tokens of output in a 524,288-token place.
+
+Aggregate rates are not the sum of A and B. Prefill: the prompt tokens read, from the start of the first request to the last first
+token. Decode: all tokens written, from the first first token to the end of the last request. A's decode is low because it starts
+writing while the end of B's prompt is still being read.
+
+The previous table (13 November, the 1017 weights, an older build) used the same prompts with one sample a cell. One request alone
+now reads prompts 31 to 44% faster at 2K to 512K. Those engines had places of 1,048,576 tokens and also read a
+1,048,440-token prompt: 542.9 prefill and 68.3 decode alone. A pair of them decoded at 15.9 in aggregate; this README said 38.5 by mistake.
 
 ## Added an Undo Log: faster prefill for tail edits and repeated edits in context
 
