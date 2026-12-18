@@ -6494,12 +6494,25 @@ struct Model::Impl {
         bool ok = cudaMalloc(&buf, n) == cudaSuccess;
         ok = ok && cudaStreamSynchronize(cs) == cudaSuccess && gather_cols_zc(src, dr, d0, dh, g.dim, buf, down_zc_env(), cs) &&
              cudaStreamSynchronize(cs) == cudaSuccess && cudaMemcpy(got.data(), buf, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-        if (buf != nullptr) cudaFree(buf);
         ok = ok && std::memcmp(want.data(), got.data(), n) == 0;
         if (!ok) {
             cudaGetLastError();
             down_zc_bad.store(1);
         }
+        if (ok && (down_2d_env() || std::getenv("DS4_SKIP_CTL") != nullptr)) {   // (DS4_DOWN_2D: the copy engine's, the same way)
+            std::fill(got.begin(), got.end(), (uint8_t) 0);
+            const bool same = cudaMemset(buf, 0, n) == cudaSuccess && down_2d(src, dr, d0, dh, buf, cs) &&
+                              cudaStreamSynchronize(cs) == cudaSuccess &&
+                              cudaMemcpy(got.data(), buf, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                              std::memcmp(want.data(), got.data(), n) == 0;
+            if (!same) {   // (the kernel's gather goes on in its place)
+                cudaGetLastError();
+                down_2d_bad.store(1);
+            }
+            std::fprintf(stderr, "ds4: CUDA%d DS4_DOWN_2D check (layer %d expert %d member %d, %zu bytes): %s\n", dev, l.il,
+                         e, mi, n, same ? "the readers' bytes, bit for bit" : "DIFFERENT - off");
+        }
+        if (buf != nullptr) cudaFree(buf);
         std::fprintf(stderr, "ds4: CUDA%d DS4_DOWN_ZC check (layer %d expert %d member %d, %zu bytes): %s\n", dev, l.il, e,
                      mi, n, ok ? "the readers' bytes, bit for bit" : "DIFFERS or failed - off");
         return ok;
@@ -6544,7 +6557,8 @@ struct Model::Impl {
                     const uint8_t* src = mx_part_ptr(l, e, 2, 0);
                     const size_t dr = gg::type_row_bytes(t2, g.ff), d0 = gg::type_row_bytes(t2, x.ff0);
                     ok = down_zc_check(l, e, mi, src, dr, d0, dh, cs) &&
-                         gather_cols_zc(src, dr, d0, dh, g.dim, dst + x.hlay.trellis[2], down_zc_env(), cs);
+                         (down_2d_on() ? down_2d(src, dr, d0, dh, dst + x.hlay.trellis[2], cs)
+                                       : gather_cols_zc(src, dr, d0, dh, g.dim, dst + x.hlay.trellis[2], down_zc_env(), cs));
                 }
             }
         } else if (l.lay.fmt == gg::kFmtMXFP4 && l.nm > 1 && si != nullptr)
@@ -9704,6 +9718,24 @@ struct Model::Impl {
     }
     mutable std::atomic<int> down_zc_ctl{-1};   // (DS4_SKIP_CTL's third byte, tests: '0' off, '1' on for the run)
     mutable std::atomic<int> down_zc_bad{0};    // (its check failed on a device: off from then on)
+    // DS4_DOWN_2D=1 (off by default, with DS4_DOWN_ZC): those columns by the GPU's copy engine (a 2D copy) instead of the
+    // gather kernel, which shares the GPU with the prompt's math and slows down beside it (V100S, an expert's three
+    // matrices beside a math load: 910 us with the kernel, 195 us with the 2D copy, 195 us either way without the load).
+    // The same bytes, checked once a device; a difference keeps the kernel
+    static bool down_2d_env() {
+        static const bool on = [] { const char* e = ds4_env("DS4_DOWN_2D"); return e != nullptr && std::atoi(e) != 0; }();
+        return on;
+    }
+    mutable std::atomic<int> down_2d_ctl{-1};   // (DS4_SKIP_CTL's fourth byte, tests: '0' off, '1' on for the run)
+    mutable std::atomic<int> down_2d_bad{0};
+    bool down_2d_on() const {
+        const int c = down_2d_ctl.load(std::memory_order_relaxed);
+        return (c >= 0 ? c == 1 : down_2d_env()) && !down_2d_bad.load(std::memory_order_relaxed);
+    }
+    bool down_2d(const uint8_t* src, size_t pitch, size_t col0, size_t width, uint8_t* dst, cudaStream_t cs) const {
+        return cudaMemcpy2DAsync(dst, width, src + col0, pitch, width, (size_t) g.dim, cudaMemcpyHostToDevice, cs) ==
+               cudaSuccess;
+    }
     bool down_zc_ok(const Layer& l) const {
         const int c = down_zc_ctl.load(std::memory_order_relaxed);
         if (down_zc_env() <= 0 || c == 0 || down_zc_bad.load(std::memory_order_relaxed) || NH != 1 || l.nm < 2 ||
@@ -20418,14 +20450,19 @@ struct Model::Impl {
         int sur = skip_unpicked_rows();
         if (sur == kSkipFiles) sur = file_experts ? INT_MAX : 0;   // (HIP: by where the CPU lane's experts are read)
         // (DS4_SKIP_CTL=<file>, tests: each run reads the file's first byte - '0': no chunk waits for its routing,
-        //  as DS4_SKIP_UNPICKED_ROWS=0; anything else or no file: as configured; its second byte '0': copy_ahead
+        //  as DS4_SKIP_UNPICKED_ROWS=0; 'p': every chunk streams only its picks, as DS4_SKIP_UNPICKED=1; anything else
+        //  or no file: as configured; its second byte '0': copy_ahead
         //  before the VRAM experts' share, as before - for a paired A/B in one process)
         if (const char* ctl = std::getenv("DS4_SKIP_CTL"); ctl != nullptr && sur != INT_MIN)
             if (FILE* f = std::fopen(ctl, "rb")) {
-                if (std::fgetc(f) == '0') sur = 0;
+                const int first = std::fgetc(f);
+                if (first == '0') sur = 0;
+                else if (first == 'p') sur = INT_MAX;
                 S.copy_first = std::fgetc(f) == '0';
                 const int z = std::fgetc(f);
                 if (z == '0' || z == '1') down_zc_ctl.store(z - '0');
+                const int d2 = std::fgetc(f);
+                if (d2 == '0' || d2 == '1') down_2d_ctl.store(d2 - '0');
                 std::fclose(f);
             }
         if (sur == INT_MIN) {   // (DS4_SKIP_UNPICKED=alt: a run without, the next with)
