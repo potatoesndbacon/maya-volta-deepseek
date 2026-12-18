@@ -4747,7 +4747,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     // The fast path computes one fixed ordering. Rank-dependent penalties and
     // weight-dependent pruning must retain the original sequential selection.
     if (use_rank && (gguf::iq::bundle_mask & (1u << 28)) && n == 384 && k == 6 &&
-        T > 0 && T <= 6 && vram && rb == rbt && rs.w <= 0.0f && rs.k <= 0)
+        T > 0 && T <= (wide_rounds() ? kWin : 6) && vram && rb == rbt && rs.w <= 0.0f && rs.k <= 0)
         kernel = route_publish_kernel<true>;
 #endif
     pdl_launch(kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
@@ -5730,6 +5730,20 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
     pdl_launch(unpack_sel_rows_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, c, sel, sel_stride, a, scr->cap,
                scr->rows);
 #if !defined(STRATA_USE_HIP)
+    static const bool linear = [] {
+        const char* v = std::getenv("MAYA_DS4_ATTN_LINEAR");
+        return v && std::atoi(v) == 1;
+    }();
+    if (linear && wide_rounds() && (gguf::iq::bundle_mask & (1u << 29)) && heads == 16) {   // (as in sparse_attn)
+        bool fits = (((uintptr_t) win | (uintptr_t) scr->rows) & 15u) == 0;
+        for (int t = 0; t < T; ++t)
+            fits &= a.win0[t] >= 0 && a.nwin[t] == 128 && a.nsel[t] >= 0 && a.nsel[t] <= 512 && a.nsel[t] <= sel_stride &&
+                    a.nsel[t] <= scr->cap;
+        if (fits) {
+            pdl_launch(linear_attn, dim3(heads, T), 256, 0, s, q, win, scr->rows, scr->cap, a, sink, heads, scale, out);
+            return true;
+        }
+    }
     if (one)
         pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                    heads, d, scale, out, Finish());
@@ -6124,7 +6138,8 @@ bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             return v ? std::clamp(std::atoi(v), 0, 6) : 0;
         }();
         const bool five = ar5_rows && ar_one > 0 && (gguf::iq::bundle_mask & 262144u) &&
-                          a.nm == 4 && a.slots >= 4 && n >= 2 * 5120 && n <= ar5_rows * 5120 && n % 5120 == 0;
+                          a.nm == 4 && a.slots >= 4 && n >= 2 * 5120 && n % 5120 == 0 &&
+                          n <= (wide_rounds() && ar5_rows == 6 ? kWideRows : ar5_rows) * 5120;
         if (f16 && (n <= ar_one || five) && a.nm <= 4 && a.slots >= 2 && (gguf::iq::bundle_mask & 2048u)) {
 #if !defined(STRATA_USE_HIP)
             static const bool post = [] {
@@ -6141,6 +6156,12 @@ bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
                     AR4_POST(4);
                     AR4_POST(5);
                     AR4_POST(6);
+                    AR4_POST(7);
+                    AR4_POST(8);
+                    AR4_POST(9);
+                    AR4_POST(10);
+                    AR4_POST(11);
+                    AR4_POST(12);
 #undef AR4_POST
                 }
             }

@@ -6,6 +6,8 @@
 // What differs from query to query (its window, how much of the compressed KV it sees, how many rows it selects) is
 // known on the host and passed by value.
 #pragma once
+#include <cstdlib>
+#include <atomic>
 
 #include <cstddef>
 #include <cstdint>
@@ -268,6 +270,17 @@ struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
 };
+// DS4_WIDE_ROUNDS=1 (off by default): the decode paths tuned for one conversation's window (6 rows at most) also take the
+// rounds two conversations share (up to kWideRows rows in an exchange, kWin elsewhere): the TP4 exchange with its residual
+// step, the ranked routing, the experts' grouping, the linear attention.  The same arithmetic in the same order.
+// (a test switches it between rounds, never inside one: the group's members must take the same exchange)
+constexpr int kWideRows = 12;
+inline std::atomic<bool> wide_on{[] {
+    const char* v = std::getenv("MAYA_DS4_WIDE_ROUNDS");
+    if (v == nullptr) v = std::getenv("DS4_WIDE_ROUNDS");
+    return v != nullptr && std::atoi(v) == 1;
+}()};
+inline bool wide_rounds() { return wide_on.load(std::memory_order_relaxed); }
 constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V100, Sun)
 // heads_per_block kAttnWmma (a prompt chunk's queries): on RDNA 3/4 (gfx11/gfx12), 16 heads a block on matrix cores - the
 // products in BF16 (the query and the probabilities as a high and a low part: within rounding of the FP32 kernels,

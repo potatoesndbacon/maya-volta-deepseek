@@ -23940,6 +23940,11 @@ struct Model::Impl {
                     T >= 2 && T <= 6 && mw.k >= 1 && mw.k <= 8) {
                     group_ballot_kernel<32><<<1, 1024, 0, s>>>(mw);
                     CK(cudaGetLastError());
+                } else if (group_fast && wide_rounds() && (gg::iq::bundle_mask & (1u << 27)) && nm == 4 && T > 6 &&
+                           T <= 16 && mw.k >= 1 && mw.k <= 8) {
+                    if (T <= 8) group_ballot_kernel<32><<<1, 1024, 0, s>>>(mw);
+                    else group_ballot_wide_kernel<<<1, 1024, 0, s>>>(mw);
+                    CK(cudaGetLastError());
                 } else
 #endif
                 {

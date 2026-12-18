@@ -55,6 +55,69 @@ __global__ void __launch_bounds__(32 * Warps) group_ballot_kernel(const DS4_GROU
     }
 }
 
+// The same for T <= 16: 128 entries, four words of lanes.
+__global__ void __launch_bounds__(1024) group_ballot_wide_kernel(const DS4_GROUP_CONSTANT strata::kernels::glmf::MoeWin w) {
+    constexpr unsigned full = 0xffffffffu;
+    constexpr int W = 4;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, ne = w.T * 8;
+    __shared__ int first[W * 32];
+    unsigned long long v[W];
+#pragma unroll
+    for (int q = 0; q < W; ++q) {
+        const int i = q * 32 + lane;
+        v[q] = i < ne && (i & 7) < w.k ? w.plan_ptr[i] : 0ull;
+    }
+    for (int e = wp; e < W * 32; e += 32) {
+        unsigned long long p = 0;
+#pragma unroll
+        for (int q = 0; q < W; ++q)
+            if (q == e >> 5) p = __shfl_sync(full, v[q], e & 31);
+        int f = -1;
+#pragma unroll
+        for (int q = W - 1; q >= 0; --q) {
+            const unsigned b = __ballot_sync(full, v[q] == p);
+            if (b) f = q * 32 + __ffs(b) - 1;
+        }
+        if (lane == 0) first[e] = p == 0 ? -1 : f;
+    }
+    __syncthreads();
+    int l[W];
+    unsigned g[W];   // (the entries that are their group's first)
+    int before[W + 1];
+    before[0] = 0;
+#pragma unroll
+    for (int q = 0; q < W; ++q) {
+        l[q] = first[q * 32 + lane];
+        g[q] = __ballot_sync(full, l[q] == q * 32 + lane);
+        before[q + 1] = before[q] + __popc(g[q]);
+    }
+    if (wp == 0) {
+        int tot = 0;
+#pragma unroll
+        for (int q = 0; q < W; ++q) tot += __popc(__ballot_sync(full, l[q] >= 0));
+        if (lane == 0) {
+            *w.n_groups = before[W];
+            w.grp_start[before[W]] = tot;
+        }
+    }
+    for (int e = wp; e < ne; e += 32) {
+        const int f = first[e];
+        if (f < 0) continue;
+        int start = 0, pos = 0;
+#pragma unroll
+        for (int q = 0; q < W; ++q) {
+            start += __popc(__ballot_sync(full, l[q] >= 0 && l[q] < f));
+            pos += __popc(__ballot_sync(full, q * 32 + lane < e && l[q] == f));
+        }
+        if (lane == 0) w.grp_ent[start + pos] = e;
+        if (f == e && lane == 0) {
+            const int q = e >> 5, n = before[q] + __popc(g[q] & ((1u << (e & 31)) - 1u));
+            w.grp_ptr[n] = w.plan_ptr[e];
+            w.grp_start[n] = start;
+        }
+    }
+}
+
 #undef DS4_GROUP_CONSTANT
 }  // namespace
 }  // namespace strata::ds4
