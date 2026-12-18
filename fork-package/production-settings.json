@@ -34,6 +34,7 @@
     "DS4_BORROW": "0",
     "DS4_CACHE_BONUS": "0.25",
     "DS4_CACHE_MARGIN": "1.0",
+    "DS4_CHUNK_MIN": "96",
     "DS4_DOWN_ZC": "16",
     "DS4_DRAFT_COST": "1",
     "DS4_ENGRAM_CACHE_MB": "8192",

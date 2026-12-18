@@ -1869,6 +1869,31 @@ warmed to the text; not waiting takes another 1.2% (+- 0.2) at one row. Perplexi
 | `MAYA_DS4_GPU_MISS_NOWAIT` | `0` | `1`: no wait for the CPU lane where it has nothing to answer |
 | `MAYA_DS4_GPU_MISS_BLOCKS` | `160` | the pulling kernel's blocks |
 
+## DeepSeek: where the chunked prompt path starts (`DS4_CHUNK_MIN`)
+
+A prompt, or the new part of one whose start is already held, is read either in windows of 16 tokens or in chunks. A window
+run costs about the same for every token; the chunked path has a fixed cost and then less a token. `DS4_CHUNK_MIN=<n>` is the
+fewest new tokens that take the chunked path. The default, 512, is late for a tensor-parallel group that holds nearly every
+expert in VRAM: a follow-up of 450 tokens waits longer than one of 600.
+
+Four V100S (TP4, 150 W), DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, source text as follow-ups in chats of 6K, 36K and 100K tokens, the
+two paths in turn inside one engine (105 reads under 512 tokens, a least-squares line for each path, the three chats together):
+
+| new tokens | windows | chunked | less time |
+| ---: | ---: | ---: | ---: |
+| 100 | 0.58 s | 0.50 s | 14% |
+| 200 | 1.12 s | 0.74 s | 34% |
+| 300 | 1.66 s | 0.98 s | 41% |
+| 450 | 2.47 s | 1.34 s | 46% |
+
+The lines cross at 61 to 81 tokens, and at about 90 in a chat of 168K tokens, so `96` is the value in use there. Reads under
+it and reads of 512 tokens or more are as before, and so is the speed of writing. With many experts outside VRAM, or on other
+cards, the crossing will be elsewhere: measure it before changing the value.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `DS4_CHUNK_MIN` | `512` (`2` where every device's layers stream their experts) | the fewest new tokens read by the chunked path |
+
 ## DeepSeek: integrated GPUs
 
 An integrated GPU's memory is the PC's RAM. `--mmap-experts auto` no longer copies the CPU lane's experts into RAM

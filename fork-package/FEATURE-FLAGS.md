@@ -14,6 +14,7 @@ process. Each kernel gives the same bits as the one it replaces. Gains are what 
 | `DS4_INDEX_TC` | Indexer scores on Volta's FP16 tensor cores. | 14 | `1` |
 | `MAYA_DS4_INDEX_FAST` | Faster key decoding for the above, 6 rows or fewer. | 23 | `1` |
 | `DS4_DOWN_ZC` | Prompt reading: streamed down-projection columns gathered by the GPU out of pinned RAM, this many blocks. | - | `16` |
+| `DS4_CHUNK_MIN` | Prompt reading (upstream setting): the fewest new tokens that take the chunked path; fewer go through windows of 16. Default 512. Follow-ups of 200-450 tokens read 34-46% faster at 96; see [SETTINGS.md](../docs/SETTINGS.md). | - | `96` |
 | `MAYA_IQ_DN_PAIR`, `MAYA_DS4_DN_TP4` | Down-projection with four rows a warp (upstream 6fff5b9e), and its TP4 form for the 768-wide member. | 15, 16 | `1`, `1` |
 | `MAYA_DS4_Q8_UNIFORM`, `MAYA_DS4_Q8_VECTOR` | Q8_0 products without per-column checks; whole 16-byte loads. | 17, 25 | `1`, `1` |
 | `MAYA_DS4_Q8_SUBWARP` | Short Q8_0 rows, two a warp. 5-27% less kernel time; +0.2% in the engine, not shown to matter alone. | 19 | `1` |
