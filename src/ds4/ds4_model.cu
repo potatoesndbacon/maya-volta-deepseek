@@ -682,7 +682,6 @@ struct Dev {
     // (Phase 8BQ) the plan buffer for the position-dependent shape: [0] = ng (the compressed groups this window
     // completes), [1] = g_first. Written per window; nothing reads it yet, so adding it cannot change a result.
     int* ng_dev = nullptr;
-    int64_t* pos_dev = nullptr;                       // the window's p0, for the same purpose; [1 + k]: a multi step's k-th run's
     uint8_t* eg_rows = nullptr;
     uint16_t *emb_rows = nullptr, *ext = nullptr;   // the window's embedding rows; the window attention's rows
     AttnScratch attn_scr;   // a few queries' selected compressed rows decoded (sparse_attn)
@@ -4659,7 +4658,7 @@ struct Model::Impl {
                       dalloc(d, d.ext, ((size_t) g.win + W) * g.hd, err) && dalloc(d, d.xe, P * D, err) &&
                       dalloc(d, d.xg, P * g.ff, err) && dalloc(d, d.xu, P * g.ff, err) && dalloc(d, d.xhh, P * g.ff, err) &&
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err) && dalloc(d, d.cpu_any, 1, err) &&
-                      dalloc(d, d.ng_dev, 2, err) && dalloc(d, d.pos_dev, 1 + kWin, err);
+                      dalloc(d, d.ng_dev, 2, err);
             if (!ok) return false;
             if (!dalloc(d, d.rep_stage, (size_t) kWin * (ckv_rb() + ik_rb()), err)) return false;
             CK(cudaMemset(d.cpu_any, 0, sizeof(int)));
@@ -22652,15 +22651,6 @@ struct Model::Impl {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
-        {   // (8CC) publish the window's position once, before the layer loop (the first layer's ring and finishes read it)
-            // (a multi step, wp.nrow: each conversation's run of rows its own position - p0 is no one's there; pageable and
-            //  under 64 KB, so the runtime has copied it when the call returns)
-            int64_t ps[1 + kWin] = {p0};
-            int np = 1;
-            for (int t = 0; t < wp.nrow; ++t)
-                if (t == 0 || wp.rseq[t] != wp.rseq[t - 1]) ps[np++] = wp.rpos[t];
-            CK(cudaMemcpyAsync(d.pos_dev, ps, (size_t) np * sizeof ps[0], cudaMemcpyHostToDevice, s));
-        }
         const int D = g.dim, H = g.hc;
         bool started = false;
         std::vector<char> got(srcs.size(), 0);
@@ -22821,7 +22811,6 @@ struct Model::Impl {
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv) {
         cudaStream_t s = d.st;
-        const int64_t* const pd = d.pos_dev + (wp.nrow > 0 ? 1 + snap : 0);   // (its position on the device: run_dev's)
         const int D = g.dim, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         float* ckr = d.ckr + (size_t) r0 * HD;
@@ -22897,7 +22886,7 @@ struct Model::Impl {
                     // (the undo log: committed writes, each conversation's to its own - a verify window's: undo_commit)
                     const bool undo_comp = !spec_win && undo_h() > 0;
                     compress_win(ckr, cgr, A.c_kv, A.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s,
-                                 undo_comp ? A.undo_kv : nullptr, undo_comp ? A.undo_sc : nullptr, undo_h(), pd);
+                                 undo_comp ? A.undo_kv : nullptr, undo_comp ? A.undo_sc : nullptr, undo_h(), nullptr);   // (the host's p0)
                 }
             }
             Rows lim;
@@ -22933,10 +22922,8 @@ struct Model::Impl {
                 // (8BQ) shape-stable on the DECODE path only (a window: T <= kWin, ng <= 9, and the GEMV's
                 // column bound is NC <= 16). Prefill keeps the old guard and the old sizes exactly - padding a
                 // chunk's row count past NC is what made 8BT's attempt crawl.
-                const bool pad_ok = T <= kWin;
-                const int ng_max_i = pad_ok ? std::min(16, (int) ((T + R - 1) / R) + 1) : ng;
                 if (l.owns_k && ng > 0) {   // (no group completed: every row masked, nothing to launch)
-                    if (!mv(d, {job(l.i_wk, d.latent, d.ikr, pad_ok ? ng_max_i : ng, HD, g.ix_hd)}, err)) return false;
+                    if (!mv(d, {job(l.i_wk, d.latent, d.ikr, ng, HD, g.ix_hd)}, err)) return false;
                     Finish fi;
                     fi.w = l.ik_norm;
                     fi.eps = g.eps;
@@ -22945,15 +22932,14 @@ struct Model::Impl {
                     fi.pos_step = R;
                     fi.freqs = freqs;
                     fi.quant = 3;
-                    fi.pdst = (*A.ik)[(size_t) l.dev];   // (8BX) offset from the plan buffer
+                    fi.pdst = (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb();
                     fi.pdst_stride = (long long) ik_rb();
                     fi.off_stride = (long long) ik_rb();
-                    fi.p0_dev = pd;   // (8CC) g_first = p0/R, ng = (p0+T)/R - p0/R on the device
                     fi.T = T;
-                    finish(d.ikr, pad_ok ? ng_max_i : ng, g.ix_hd, g.ix_hd, fi, s);   // (8BQ) masked past ng on the decode path
+                    finish(d.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
                     // (the pinned stage at the run's own rows: a multi step's runs replicate one after another, and
                     //  the next run's copy out must not overwrite rows another device has not copied in yet)
-                    if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, fi.pdst, ik_rb(),
+                    if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, (*A.ik)[(size_t) l.dev], ik_rb(),
                                               (size_t) g_first * ik_rb(),
                                               (size_t) ng * ik_rb(), l.dev, err))
                         return false;
@@ -23038,44 +23024,34 @@ struct Model::Impl {
                     }
                 }
             }
-            if (l.kv_src && (ng > 0 || sr.remote || !wp.par)) {   // (8BQ) at ng_max, masked on the device: masked rows write nothing. (No group
-                              // completed: all of them masked, so no launch - a capture would need it every time;
-                              // another group's readers wait for the hand-off either way)
-                const int ng_max = (int) ((T + R - 1) / R) + 1;   // from T and R alone, never from p0
+            if (l.kv_src && (ng > 0 || sr.remote || !wp.par)) {   // (no group completed: nothing to finish; another group's
+                                                                  //  readers wait for the hand-off either way)
                 Finish fc;
                 fc.rd = g.rd;
                 fc.pos = (int) (g_first * R);
                 fc.pos_step = R;
                 fc.freqs = freqs;
                 fc.quant = 2;
-                fc.pdst = (*A.ckv)[(size_t) l.dev];   // (8BX) the row offset now comes from the plan buffer
+                fc.pdst = (*A.ckv)[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 fc.off_stride = (long long) ckv_rb();
-                fc.p0_dev = pd;   // (8CC) g_first = p0/R, ng = (p0+T)/R - p0/R on the device
                 fc.T = T;
-                finish(d.latent, ng_max, HD, HD, fc, s);
-                if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, fc.pdst, ckv_rb(),
+                if (ng > 0) finish(d.latent, ng, HD, HD, fc, s);
+                if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, (*A.ckv)[(size_t) l.dev], ckv_rb(),
                                           (size_t) g_first * ckv_rb(),
                                           (size_t) ng * ckv_rb(), l.dev, err))
                     return false;
                 if (wp.par && wp.nrow == 0 && mi == 0 && sr.remote) {   // the new rows for the other groups' readers
-                    // (8CC) the sources' g_first row offsets come from the plan buffer on the device, so the hand-off's
-                    // pointers are stable (capture-ready): gather the new ckv and index-key rows into d.rep_stage.
                     Xfer x;
-                    x.src[0] = d.rep_stage;
+                    x.src[0] = fc.pdst;
                     x.dst[0] = sr.x_stage;
                     x.bytes[0] = (size_t) ng * ckv_rb();
                     x.n = 1;
-                    if (ng > 0)
-                        rep_gather(d.rep_stage, fc.pdst, d.ng_dev + 1, ckv_rb(), (size_t) ng * ckv_rb(), s);
                     if (l.owns_k && (*A.ik)[(size_t) l.dev] != nullptr) {
-                        x.src[1] = d.rep_stage + (size_t) kWin * ckv_rb();
+                        x.src[1] = (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb();
                         x.dst[1] = sr.x_stage + x_cap() * ckv_rb();
                         x.bytes[1] = (size_t) ng * ik_rb();
                         x.n = 2;
-                        if (ng > 0)
-                            rep_gather(d.rep_stage + (size_t) kWin * ckv_rb(), (*A.ik)[(size_t) l.dev], d.ng_dev + 1,
-                                       ik_rb(), (size_t) ng * ik_rb(), s);
                     }
                     xfer_put(x, sr.x_flag, wp.win, d.xcnt, s);
                 }
@@ -23093,7 +23069,6 @@ struct Model::Impl {
     bool attn_core(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                    std::string& err, int snap = 0) {
         cudaStream_t s = d.st;
-        const int64_t* const pd = d.pos_dev + (wp.nrow > 0 ? 1 + snap : 0);   // (its position on the device: run_dev's)
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         float* q = d.q + (size_t) r0 * HQ;
@@ -23122,9 +23097,9 @@ struct Model::Impl {
               kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk, kbak, klog, undo_h(), s, qp ? d.q : nullptr,
                       qp ? d.q_fin_n : 0, HD, qp ? &d.q_fin : nullptr))) {
             if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s);
-            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s, l.mtp ? nullptr : pd);   // (a block's ring: its rows as they lie)
+            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s, nullptr);   // (a block's ring: its rows as they lie)
             finish(kvr, T, HD, HD, fk, s);
-            if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, kbak, klog, undo_h(), pd);
+            if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, kbak, klog, undo_h(), nullptr);
         }
         AttnRows ar;
         for (int t = 0; t < T; ++t) {

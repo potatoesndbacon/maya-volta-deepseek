@@ -208,6 +208,22 @@ path scores 2.2232 against 2.2207 on 8 sequences, -0.11%, with per-sequence diff
 against 99.86%. Separate runs vary by about 5%, so read this as "no slower". More drafts are kept because the drafter never had
 the penalty: a stronger one in the verify window made its guesses agree less often.
 
+## Fix: window positions from the host (18 December 2026)
+
+Found and fixed by [u/culyun](https://www.reddit.com/user/culyun/) ([fork and notes](https://github.com/culyun/maya-volta-deepseek/tree/vibe/fix-cli-arg-assumptions/vibe)).
+Thank you.
+
+On four V100-SXM2 32 GB cards (TP4, 1214 UD-IQ2_XXS) this fork answered with garbage: 4 of 12 sanity prompts right, where upstream
+Maya 1.1.60 got 12 of 12. The decode window's position was read from a small GPU buffer instead of being passed to each kernel, in
+preparation for CUDA graphs that this fork never captures. The position is passed from the host again, as upstream 1.1.60 does. With
+that, u/culyun measured 12 of 12 sanity prompts and 9 of 9 needles at 1K to 6K tokens, and 3 of 3 needles at 114K.
+Those numbers are for u/culyun's patch; the version here also removes the leftover buffer code, and has been built but not yet run.
+
+Why the GPU buffer gives wrong positions on those cards is not known; the PCIe V100S cards these builds run on did not show it. Reading
+the code also showed that a layer-split or single-GPU run without `--threads` never filled that buffer. The buffer is gone, so that
+case is closed too. If an older build of this fork gave you garbage, update and start with empty saved conversations
+(`MAYA_DS4_SLOT_DIR`).
+
 ## Context-length performance snapshot
 
 Measured on a Proxmox VM with a Epyc 7452, 110gb of memory on the VM, four 150 W Tesla V100S GPUs with P2P TP4 passed through, stock DSpark, greedy
