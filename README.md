@@ -118,7 +118,7 @@ Settings:
   conversation's state at a flat row or after an `--ids` run, for comparison; `DS4_JUNK_DRAFTS=<id>` replaces every
   draft with one token, which tests that a window cannot leak into earlier rows.
 
-## Unbound: an adapter option (16 December 2026)
+## Unbound: an abliterated adapter option (16 December 2026)
 
 > DeepSeek-V4.1-Flash-1214 Unbound by nokeep labs (https://nokeep.ai), under the nokeep Unbound Attribution License
 > 1.0. A derivative keeps "Unbound" in its name and carries this credit.
