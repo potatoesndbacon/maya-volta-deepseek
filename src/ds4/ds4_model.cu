@@ -659,7 +659,6 @@ struct Dev {
     bool q_fin_on = false;
     int q_fin_n = 0;
     Finish q_fin;
-    float* hc_parts = nullptr;    // (DS4_HC_PART) hc_mix_part's sums, kHcParts a row
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     // (the Monitor's map: the prompt chunks' buffers, out of scratch; of the weights, the copies a group's members
@@ -1635,7 +1634,6 @@ struct Model::Impl {
     bool hc_msn_on = false;
     bool x_early = false;    // DS4_X_EARLY=1: x into the request beside the router's dots
     bool kv_one = false;     // DS4_KV_ONE=1: attn_core's ring_to_ext, KV finish and ext_to_ring in one launch (kv_rows)
-    bool hc_part = false;    // DS4_HC_PART=1 (with DS4_HC_FUSE=2): a decode window's hc_mix by warp (hc_mix_part)
     bool fin_fold = false;   // DS4_FIN_FOLD=1: q's and the attention output's rotations in their neighbours' launches
     // DS4_ROUTE_FUSE=1: a decoded token's (T 1) router stage on a group's lead with a next layer to guess
     // (route_fusable) - its gate and the next layer's in one launch (gemv_f32_pair), the routing and the guesses in
@@ -4253,25 +4251,12 @@ struct Model::Impl {
             if (x_early)
                 std::fprintf(stderr, "ds4: a decode window's x into the request beside the router's dots (DS4_X_EARLY=1)\n");
         }
-        if (const char* v = ds4_env("DS4_HC_PART")) {   // (MAYA_DS4_HC_PART)
-            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
-                err = std::string("DS4_HC_PART=") + v + ": 1 or 0";
-                return false;
-            }
-            hc_part = v[0] == '1';
-            if (hc_part && (!hc_fuse_win || g.hc != 4 || (g.dim * g.hc) % 1024 != 0)) {
-                err = "DS4_HC_PART=1 needs DS4_HC_FUSE=2, four streams and a state of whole 1024s";
-                return false;
-            }
-            if (hc_part) std::fprintf(stderr, "ds4: a decode window's HC mixes by warp (DS4_HC_PART=1)\n");
-        }
         if (const char* v = ds4_env("DS4_FIN_FOLD")) {
-            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
-                err = std::string("DS4_FIN_FOLD=") + v + ": 2, 1 or 0";
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_FIN_FOLD=") + v + ": 1 or 0";
                 return false;
             }
-            fin_fold = v[0] != '0';
-            fin_fold_linear = v[0] == '2';   // (the output's in the linear attention kernel, and only there)
+            fin_fold = v[0] == '1';
             if (fin_fold) std::fprintf(stderr, "ds4: q's and the attention output's finish in their neighbours' launches (DS4_FIN_FOLD=1)\n");
         }
         if (const char* v = ds4_env("DS4_KV_ONE")) {
@@ -4986,8 +4971,7 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
-            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hc_cnt, 2 * W, err) ||
-                (hc_part && !dalloc(d, d.hc_parts, (size_t) W * kHcParts, err)) || !hmap(d.hand, bounce_bytes(), err) ||
+            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hc_cnt, 2 * W, err) || !hmap(d.hand, bounce_bytes(), err) ||
                 !hmap(d.hand_flag, 32, err) || !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) ||
                 !dalloc(d, d.grp_ent, P, err) || !dalloc(d, d.n_groups, 4, err))
                 return false;
@@ -17959,7 +17943,7 @@ struct Model::Impl {
     // (DS4_HC_FUSE) hc_split_pre_norm's arguments for layer l's attention (ffn false) or FFN: its split weights and
     // norm, the model's constants, these buffers (a decoded token's)
     HcFuse hc_args(const Layer& l, bool ffn, const float* mixes, const float* h, const float* mix, float* x, int8_t* q,
-                   float* qd, float* pre, float* post, float* comb, float* pre_copy, const float* parts = nullptr) const {
+                   float* qd, float* pre, float* post, float* comb, float* pre_copy) const {
         HcFuse a;
         a.mixes = mixes;
         a.scale = ffn ? l.hcf_scale : l.hca_scale;
@@ -17979,8 +17963,6 @@ struct Model::Impl {
         a.x = x;
         a.q = q;
         a.qd = qd;
-        a.parts = parts;
-        a.part_stride = kHcParts;
         return a;
     }
 
@@ -23614,15 +23596,6 @@ struct Model::Impl {
         }
         if (NHL == 0) return true;
         const float scale = 1.0f / std::sqrt((float) HD);
-        Finish fo;   // (the output's finish: in the attention's launch where DS4_FIN_FOLD=2 covers all the rows)
-        fo.rd = g.rd;
-        fo.vpp = NHL;
-        fo.freqs = freqs;
-        fo.inverse = 1;
-        fo.quant = 1;
-        FinishRows fp;
-        for (int t = 0; t < T; ++t) fp.pos[t] = mp.pos[t];
-        bool fd = false;
         if (l.mtp) {   // (each block's rows after its ring's in d.mext, as its queries' selection: one launch)
             IotaRows io;
             for (int t = 0; t < T; ++t) {
@@ -23633,7 +23606,6 @@ struct Model::Impl {
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
         } else {
-            const bool fold = fin_fold && fin_fold_linear && T != 5 && T != 6;   // (as in sparse_attn)
             // a run's class: the kernels sparse_attn takes for it - the few-queries path for one query (1) or a few
             // (2), else (0) the packed kernel, which keeps its own launch
             int cls[kMaRows];
@@ -23658,13 +23630,21 @@ struct Model::Impl {
                     sparse_attn(qb, d.mext, c.ckv[0], sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, kKvFp4, 0,
                                 &d.attn_scr);
                 else if (!sparse_attn_rows(qb, d.mext, c, sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, b.n == b.nrun,
-                                           &d.mscr, fold && ns == 1 && b.n == T ? &fo : nullptr, &fp, &fd)) {
+                                           &d.mscr)) {
                     err = "DS4_MULTI_ATTN: the rows' attention refused";
                     return false;
                 }
             }
         }
-        if (!fd && !finish_rows(d.o, T * NHL, HD, HD, fo, fp, s)) {
+        Finish fo;
+        fo.rd = g.rd;
+        fo.vpp = NHL;
+        fo.freqs = freqs;
+        fo.inverse = 1;
+        fo.quant = 1;
+        FinishRows fp;
+        for (int t = 0; t < T; ++t) fp.pos[t] = mp.pos[t];
+        if (!finish_rows(d.o, T * NHL, HD, HD, fo, fp, s)) {
             err = "DS4_MULTI_ATTN: the output's finish refused";
             return false;
         }
@@ -23798,7 +23778,6 @@ struct Model::Impl {
         }
         // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
         const bool msn = fuse && hc_msn_on && T <= kWin && (gg::iq::bundle_mask & 2u);
-        const bool hp = fuse && !msn && hc_part && d.hc_parts != nullptr && T <= kWin;   // (DS4_HC_PART)
         if (msn) {
             HcMsn ma_;
             ma_.fn = l.hca_fn;
@@ -23810,15 +23789,12 @@ struct Model::Impl {
         } else if (ms)
             hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hca_scale, l.hca_base, H,
                          g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, hcs);
-        else if (hp)
-            hc_mix_part(d.h, l.hca_fn, H * D, (2 + H) * H, T, d.hc_parts, s);
         else
             hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
         gg::PreQ8 xq8;
         if (fuse) {
             if (!msn) hc_split_pre_norm(
-                hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr,
-                        hp ? d.hc_parts : nullptr), s, T);
+                hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr), s, T);
             xq8.x = d.x;
             xq8.q = d.xq8;
             xq8.d = d.xd8;
@@ -23938,15 +23914,13 @@ struct Model::Impl {
         } else if (ms)
             hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hcf_scale, l.hcf_base, H,
                          g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, hcs);
-        else if (hp)
-            hc_mix_part(d.h, l.hcf_fn, H * D, (2 + H) * H, T, d.hc_parts, s);
         else
             hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
         if (msn) {   // (above)
         } else if (fuse)   // (d.pre's copy of f_pre now: nothing here reads d.pre before the layer's end)
             hc_split_pre_norm(
                 hc_args(l, true, d.mix, d.h, d.a_pre, d.x, hc_fuse_win ? d.xq8 : nullptr, hc_fuse_win ? d.xd8 : nullptr,
-                        d.f_pre, d.f_post, d.f_comb, d.pre, hp ? d.hc_parts : nullptr),
+                        d.f_pre, d.f_post, d.f_comb, d.pre),
                 s, T);   // (=2: x rounded for the shared expert's w1 / w3 - xq8 now the FFN's)
         else {
             if (!ms)
