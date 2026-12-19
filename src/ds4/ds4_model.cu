@@ -906,6 +906,7 @@ struct Layer {
     size_t hblob = 0;
     bool packed_host = false;  // NH1: consecutive GPU-ready member blobs in each resident host slot
     int ff0 = 0, ffn = 0;     // this member's FFN columns [ff0, ff0 + ffn) (split128 of n_ff; the whole one alone)
+    int sh0 = 0, shn = 0;     // ... of the shared expert: the same, or DS4_SHARED_BALANCE's part
     // this member's heads [ah0, ah0 + ahn) and wo_a groups [og0, og0 + ogn) - all of them alone; in a group of more
     // members than the heads split among evenly (head_members: 9, 7 or 6 over 64 heads), the first ones none: their
     // attention adds nothing to the sum
@@ -2913,6 +2914,35 @@ struct Model::Impl {
         return true;
     }
     static Layer& member(Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
+    // DS4_SHARED_BALANCE=1 (MAYA_DS4_SHARED_BALANCE, opt-in; with DS4_TP_GGUF_UNEVEN): where one member takes the routed
+    // experts' odd block, it takes as many blocks less of the shared expert - four members, nine blocks: 3 2 2 2 of the
+    // routed and 1 3 3 2 of the shared (the sums 4 5 5 4, before 6 4 4 4).  The member with the 2 is member 0, which
+    // also publishes the round's routing, or, where that one has the odd block, the last.  Other splits stay as they are.
+    static bool shared_balance() {
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_DS4_SHARED_BALANCE");
+            if (v == nullptr) v = std::getenv("DS4_SHARED_BALANCE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    void balance_shared(Layer& l) const {
+        if (l.nm != 4 || tp_blk <= 0 || g.ff != 9 * tp_blk) return;
+        int odd = -1;
+        for (int m = 0; m < 4; ++m) {
+            const int b = member(l, m).ffn / tp_blk;
+            if (b == 3 && odd < 0) odd = m;
+            else if (b != 2) return;
+        }
+        if (odd < 0) return;
+        const int two = odd == 0 ? 3 : 0;
+        for (int m = 0, at = 0; m < 4; ++m) {
+            Layer& x = member(l, m);
+            x.sh0 = at;
+            x.shn = tp_blk * (m == odd ? 1 : m == two ? 2 : 3);
+            at += x.shn;
+        }
+    }
     // abliteration: the T rows of y (a write about to enter hc_post, all-reduced already) lose their component along
     // the direction - what the rank-1 LoRA does to attn_output_b / ffn_down_shexp / ffn_down_exps.  Only the rows whose
     // conversation asks (set_ablate): a pass of one conversation by its setting, a multi pass's rows (wp.nrow) each by
@@ -4763,6 +4793,8 @@ struct Model::Impl {
         for (Layer& l : L) {
             l.ff0 = 0;
             l.ffn = g.ff;
+            l.sh0 = 0;
+            l.shn = g.ff;
             l.ah0 = l.og0 = 0;
             l.ahn = g.heads;
             l.ogn = g.o_groups;
@@ -4826,6 +4858,7 @@ struct Model::Impl {
                     x.ff0 = m * x.ffn;
                 } else
                     split128(g.ff, l.nm, m, x.ff0, x.ffn, l.il % l.nm);   // (rot: the odd blocks go round the members)
+                x.sh0 = x.ff0, x.shn = x.ffn;
                 size_t off = 0;
                 for (int r = 0; r < 3; ++r) {
                     const int k = r < 2 ? g.dim : x.ffn, n = r < 2 ? x.ffn : g.dim;
@@ -4853,6 +4886,7 @@ struct Model::Impl {
                 x.hlay.fmt = l.lay.fmt;
                 x.hblob = off;
             }
+            if (gguf_x && tp_uneven && l.nm > 1 && shared_balance()) balance_shared(l);
         }
         // which devices hold each source's compressed KV / index keys
         for (Src& s : srcs) {
@@ -7501,7 +7535,7 @@ struct Model::Impl {
             const std::string& P = l.name;
             // (DS4_TP_GGUF_UNEVEN: the shared expert split at the member's own FFN range, as the routed experts -
             //  which needs it as wide as theirs)
-            const int sr0 = nm > 1 && tp_uneven && l0.lay.fmt == gg::kFmtMXFP4 ? l.ff0 : -1;
+            const int sr0 = nm > 1 && tp_uneven && l0.lay.fmt == gg::kFmtMXFP4 ? l.sh0 : -1;
             if (sr0 >= 0) {
                 const Tensor* sw = pk.get(P + "ffn.shared_experts.w1.weight");
                 if (sw == nullptr || sw->shape.size() != 2 || (int) sw->shape[0] != g.ff) {
@@ -7531,15 +7565,15 @@ struct Model::Impl {
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
                       (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
-                      mat(d, P + "ffn.shared_experts.w1", l.s1, err, &sp, mi, nm, true, l.il % nm, sr0, l.ffn) &&
-                      mat(d, P + "ffn.shared_experts.w2", l.s2, err, &sp, mi, nm, false, l.il % nm, sr0, l.ffn) &&
-                      mat(d, P + "ffn.shared_experts.w3", l.s3, err, &sp, mi, nm, true, l.il % nm, sr0, l.ffn);
+                      mat(d, P + "ffn.shared_experts.w1", l.s1, err, &sp, mi, nm, true, l.il % nm, sr0, l.shn) &&
+                      mat(d, P + "ffn.shared_experts.w2", l.s2, err, &sp, mi, nm, false, l.il % nm, sr0, l.shn) &&
+                      mat(d, P + "ffn.shared_experts.w3", l.s3, err, &sp, mi, nm, true, l.il % nm, sr0, l.shn);
             if (!ok) return false;
             if (!unb_put(d, l, nm, mi, na, ha, sr0, err)) return false;
-            // (decode's shared expert runs with the routed experts' FF as its rows' stride: the same width a member)
-            if (nm > 1 && tp_uneven && (l.s1.n != l.ffn || l.s3.n != l.ffn || l.s2.k != l.ffn)) {
+            // (the shared expert's rows are shn apart: its stored part is that wide)
+            if (nm > 1 && tp_uneven && (l.s1.n != l.shn || l.s3.n != l.shn || l.s2.k != l.shn)) {
                 err = "layer " + std::to_string(l.il) + ": the shared expert's part (" + std::to_string(l.s1.n) +
-                      ") is not the member's FFN range (" + std::to_string(l.ffn) + ")";
+                      ") is not the member's FFN range (" + std::to_string(l.shn) + ")";
                 return false;
             }
             l.sink += (size_t) l.ah0;
@@ -13851,7 +13885,7 @@ struct Model::Impl {
                          const float* w, std::vector<float>& routed, std::vector<float>& shared, std::string& err) {
         const Layer& xm = member(l, m);
         Dev& d = devs[(size_t) xm.dev];
-        const int D = g.dim, FF = xm.ffn;
+        const int D = g.dim, FF = xm.ffn, SF = xm.shn;
         if (cudaSetDevice(d.id) != cudaSuccess) {   // (before anything is made or enqueued: an ordinary failure)
             (void) cudaGetLastError();
             err = "TP check: CUDA" + std::to_string(d.id) + " (layer " + std::to_string(l.il) + " member " +
@@ -13883,8 +13917,8 @@ struct Model::Impl {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) ev = nullptr;
         bool ok = ev != nullptr && take(dx, (size_t) D * 4) && take(dh, (size_t) kPicks * FF * 4) &&
-                  take(dout, (size_t) D * 4) && take(dsg, (size_t) FF * 4) && take(dsu, (size_t) FF * 4) &&
-                  take(dsh, (size_t) FF * 4) && take(dsho, (size_t) D * 4) && take(dw, (size_t) kPicks * 4) &&
+                  take(dout, (size_t) D * 4) && take(dsg, (size_t) SF * 4) && take(dsu, (size_t) SF * 4) &&
+                  take(dsh, (size_t) SF * 4) && take(dsho, (size_t) D * 4) && take(dw, (size_t) kPicks * 4) &&
                   take(dp, (size_t) kPicks * 8);
         if (ok && cudaMallocHost((void**) &back, (size_t) 2 * D * 4) != cudaSuccess) {
             back = nullptr;
@@ -13908,9 +13942,9 @@ struct Model::Impl {
                 ma.limit = g.lim;
                 gg::moe_gate_up(ma, dx, dh, d.st);
                 gg::moe_down(ma, dh, nullptr, dout, d.st);
-                ok = mv(d, {job(xm.s1, dx, dsg, 1, D, FF), job(xm.s3, dx, dsu, 1, D, FF)}, err);
-                if (ok) swiglu(dsg, dsu, FF, g.lim, dsh, d.st);
-                ok = ok && mv(d, {job(xm.s2, dsh, dsho, 1, FF, D)}, err);
+                ok = mv(d, {job(xm.s1, dx, dsg, 1, D, SF), job(xm.s3, dx, dsu, 1, D, SF)}, err);
+                if (ok) swiglu(dsg, dsu, SF, g.lim, dsh, d.st);
+                ok = ok && mv(d, {job(xm.s2, dsh, dsho, 1, SF, D)}, err);
             }
             ok = ok && cudaGetLastError() == cudaSuccess && gg::launch_errors() == e0 &&   // (the readback: before the end)
                  cudaMemcpyAsync(back, dout, (size_t) D * 4, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
@@ -19947,12 +19981,13 @@ struct Model::Impl {
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         // the shared expert into acc while the host waits for the bounds
-        if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
+        const int SF = l.shn;   // (its part: at most the widest routed one, c.FF)
+        if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, SF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, SF, 0.0f, err))
             return false;
-        swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
-        if (l.ub.shared) unb_pre(l.ub.d_sh, l.ub.sh_v, l.ub.sh_ld, l.ub.sh_r, c.sg, (size_t) FF, l.s2.k, T, c.ub_v, s);
-        x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
-        if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        swiglu(c.sg, c.su, T * SF, g.lim, c.sg, s);
+        if (l.ub.shared) unb_pre(l.ub.d_sh, l.ub.sh_v, l.ub.sh_ld, l.ub.sh_r, c.sg, (size_t) SF, l.s2.k, T, c.ub_v, s);
+        x3::rows_f16(c.sg, SF, nullptr, T, SF, c.sh16, s);
+        if (!gemm(d, c, l.s2, c.sh16, SF, T, c.acc, D, 0.0f, err)) return false;
         if (l.ub.shared) unb_post(l.ub.B, l.ub.ss, l.ub.proj_s, l.ub.sh_u, l.ub.sh_r, c.acc, (size_t) D, T, c.ub_v, s);
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
@@ -23970,10 +24005,10 @@ struct Model::Impl {
             }
             const bool no_lane = miss_on && sq != 0 && wp.no_lane[l.il];
             {
-                x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
+                x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, l.shn), job(l.s3, d.x, d.su, T, D, l.shn)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
             }
-            if (!shared_down(d, l, T, FF, err)) return false;
+            if (!shared_down(d, l, T, l.shn, err)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
