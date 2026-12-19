@@ -272,6 +272,7 @@ Tokens per second. A is the request whose first token came first.
 | 523,760 | 1,155.3 | 122.2 | 568.9 / 564.3 | 1,126.4 | 77.7 / 48.1 | 125.9 |
 
 Measured 18 December with `DS4_DOWN_2D=1`, 512 tokens written per request, medians of three runs up to 32,768 and one run above.
+That switch reads prompts about 5 to 6% faster and is in a local build, not yet in this repository's source.
 523,760 tokens leaves room for those 512 in a 524,288-token place.
 
 Prefill, aggregate: the prompt tokens read, from the start of the first request to the last first token. Decode with two requests
@@ -282,8 +283,8 @@ the seconds in which A waits while the end of B's prompt is read. That wait is r
 but in so short an answer it hid the writing speed.
 
 The November table (13 November, the 1017 weights, an older build) used the same prompts with one sample a cell. One request alone
-now reads prompts 38 to 46% faster at 2K to 512K; its figures for two requests writing were counted the old way and do not compare. Those engines had places of 1,048,576 tokens and also read a
-1,048,440-token prompt: 542.9 prefill and 68.3 decode alone. A pair of them decoded at 15.9 in aggregate; this README said 38.5 by mistake.
+now reads prompts 38 to 46% faster at 2K to 512K; its figures for two requests writing were counted the old way and do not compare.
+Those engines had places of 1,048,576 tokens and also read a 1,048,440-token prompt: 542.9 prefill and 68.3 decode alone. A pair of them decoded at 15.9 in aggregate; this README said 38.5 by mistake.
 
 ### Estimate: the same table at a regular V100's memory speed
 
