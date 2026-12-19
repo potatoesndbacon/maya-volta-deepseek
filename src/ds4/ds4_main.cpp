@@ -354,6 +354,8 @@ float dspark_cum_default() {
 // drafted round is current); such a round's time counts with the draft's measured time added, so the policy keeps
 // comparing rounds that drafted.  MAYA_DS4_LOOKUP_TRUST=0: every round drafts first (a request's lookup_trust=0|1 key
 // over it).  (Upstream v1.1.61; on by default there and here)
+const char* ds4_env(const char* name);
+
 struct Lookup {
     strata::spec::SuffixDrafter sfx;
     strata::spec::DraftPolicy policy;   // (over the engine's life: the round times are this PC's)
@@ -362,8 +364,20 @@ struct Lookup {
     long long trusted = 0;                               // ... of them verified alone (no draft made)
     double draft_ms = 0.0;                               // a draft()'s time (EMA)
     int t_mtp = 1;                                       // the last drafted window's tokens (trust's comparison)
+    int prop_k = 0;                                      // this round's proposal (buf[0 .. prop_k)), not verified: scored after it
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
-    Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {}
+    // DS4_LOOKUP_MIN=<0 .. 0.99> (MAYA_DS4_LOOKUP_MIN; unset or 0: none): a copy is verified only while matches of its
+    // length hold at that rate or better - dspark_conf's floor for the lookup, whose tokens carry no confidence
+    Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {
+        if (const char* v = ds4_env("DS4_LOOKUP_MIN")) {
+            const double q = std::atof(v);
+            if (q > 0.0 && q < 1.0) {
+                policy.set_lookup_floor(q);
+                std::fprintf(stderr, "maya-ds4: DS4_LOOKUP_MIN=%.2f: no prompt-lookup drafts of a match length that holds less "
+                                     "often\n", q);
+            }
+        }
+    }
     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
         static const bool deep = [] {
             const char* v = ds4_env("DS4_LOOKUP_DEEP");
@@ -446,9 +460,9 @@ struct DraftCost {
 // DS4_FLAT_GUARD: the round after a cut verdict, a plain one-token step (no DSpark, no lookup window)
 static bool g_flat_step = false;
 
-bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
-           float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr) {
+bool round_body(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
+                float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
+                int& accepted, std::string& err, float cum_min, Lookup* lk, DraftCost* dc) {
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
@@ -465,6 +479,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
         //  would skip it at a cut first draft, leaving none to weigh the lookup against; past it, the lazy cut)
         const int k = lk != nullptr ? lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data()) : 0;
+        if (lk != nullptr) lk->prop_k = k;
         // a trusted lookup (Lookup, above): its window verified alone, no draft this round (not beside drawn drafts:
         // the lookup is never weighed against those here)
         static const bool trust_on = [] {
@@ -566,6 +581,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     // step - each a point to verify(), as beside DSpark
     if (lk != nullptr && !drafter && !force_step && room > 1) {
         const int k = lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
+        lk->prop_k = k;
         match = lk->sfx.last_match();
         strata::spec::DraftPolicy::Pick pk;
         if (k > 0) pk = lk->policy.choose(1, k, match);
@@ -591,6 +607,37 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     if (lk != nullptr) lk->policy.observe(false, 1, 0, match, now_ms() - t0);
     if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0);   // (drafted, none verified)
     return true;
+}
+
+bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
+           float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
+           int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr) {
+    const long long w0 = lk != nullptr ? lk->windows : 0;
+    if (lk != nullptr) lk->prop_k = 0;
+    if (!round_body(m, tok, room, spec, conf_min, temperature, top_p, top_k, min_p, seed, counter, out, offered, accepted,
+                    err, cum_min, lk, dc))
+        return false;
+    // (DS4_LOOKUP_MIN: a proposal left out still teaches its rate, against the tokens written instead - else a match
+    //  length once under the floor would never be measured again)
+    if (lk != nullptr && lk->policy.lookup_floor() > 0.0 && lk->windows == w0 && lk->prop_k > 0 && !out.empty()) {
+        const int n = std::min<int>(lk->prop_k, (int) out.size());
+        int held = 0;
+        while (held < n && lk->buf[(size_t) held] == out[(size_t) held]) ++held;
+        lk->policy.observe_proposal(lk->sfx.last_match(), held, held < n);
+    }
+    return true;
+}
+
+// DS4_DRAFT_REST=0 (MAYA_DS4_DRAFT_REST; 1, the default): after a round whose drafts all fell under the confidence floor
+// the next one drafts again, instead of resting a round.  The floor is the same; DS4_FLAT_GUARD's step is kept
+bool draft_rests() {
+    static const bool on = [] {
+        const char* v = ds4_env("DS4_DRAFT_REST");
+        const bool r = v == nullptr || std::atoi(v) != 0;
+        if (!r) std::fprintf(stderr, "maya-ds4: DS4_DRAFT_REST=0: no round without drafts after one with none confident enough\n");
+        return r;
+    }();
+    return on;
 }
 
 struct Req {
@@ -2132,7 +2179,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 d_off += off;
                 d_acc += acc;
-                cool = try_spec && off == 0;
+                cool = try_spec && off == 0 && draft_rests();
                 if (m.take_flat_redo()) cool = g_flat_step = true;   // (DS4_FLAT_GUARD: the next round a step)
                 if (close_think && !got.empty()) got.back() = r.think_end;   // (room 1: one token, not fed yet)
                 std::reverse(got.begin(), got.end());
@@ -2416,7 +2463,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             brk_rounds = 0;
             brk_ms = 0;
             if (read_break > 0 && piece > 0 && !yield && round_in_piece) {
-                const bool last = a.r.ids.size() - a.P.done <= piece;
+                // (or the next one is: piece_due() gives such a prompt one round between its pieces, so a full share
+                //  within this one would hold back a first token the pieces' own rule does not)
+                const size_t left = a.r.ids.size() - a.P.done;
+                const bool last = left <= 2 * piece;
                 const double t_piece = now_ms();
                 const auto writes = [&] {
                     return std::any_of(acts.begin(), acts.end(),
@@ -2656,7 +2706,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 } else {
                     a.d_off += off;
                     a.d_acc += acc;
-                    a.cool = try_spec && off == 0;
+                    a.cool = try_spec && off == 0 && draft_rests();
                     if (m.take_flat_redo()) a.cool = g_flat_step = true;   // (DS4_FLAT_GUARD: the next round a step)
                     if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
                     std::reverse(a.got.begin(), a.got.end());
@@ -2802,7 +2852,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                                    a.counter++);
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
-                            a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
+                            a.cool = tried[(size_t) i] != 0 && draft_rests();   // (its drafter tried and kept none: rests a round)
                         }
                         stepped = true;
                     }
@@ -2847,7 +2897,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
-                            a.cool = tried[(size_t) i] && d.empty();
+                            a.cool = tried[(size_t) i] && d.empty() && draft_rests();
                             if (m.take_flat_redo()) a.cool = true;   // (round(): no g_flat_step - another conversation's)   // (DS4_FLAT_GUARD: the next round a step)
                             a.got.assign(d.begin(), d.begin() + acc);
                             if (next >= 0) a.got.push_back(next);   // (next -2: a cut at row 0, no token)
