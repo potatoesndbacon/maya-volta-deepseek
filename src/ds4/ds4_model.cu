@@ -20738,6 +20738,8 @@ struct Model::Impl {
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
                 if (brk_step > 0 && (il + 1) % brk_step == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
                     c.at.store("paused between two layers for the other conversations' rounds", std::memory_order_relaxed);
+                    // (the next chunk's Engram rows are read by the bound conversation's tokens: all read before rounds bind another)
+                    if (eg_next.valid()) eg_next.wait();
                     workers[(size_t) di]->park();
                     cudaSetDevice(d.id);
                     c.at.store("putting the chunk's layers on its streams", std::memory_order_relaxed);
@@ -22378,10 +22380,10 @@ struct Model::Impl {
         // (a part with more to come: the next part's first chunk's Engram rows asked for now, behind the run's own -
         //  this thread only waits for the devices meanwhile)
         const bool ahead_next = whole != nullptr && !run_end;
-        // (DS4_READ_BREAK: one chunk over one group of every device, its buffers its own, no layer-major flow)
+        // (DS4_READ_BREAK: one chunk, or the two a long prompt's skip cuts it into, over one group of every device, no flow)
         bool flows = false;
         for (const auto& c : chunks) flows = flows || (c != nullptr && c->flow);
-        brk_step = brk_fn && brk_layers > 0 && whole == nullptr && par && !lm && !flows && !logits_all && !lent && run.T.size() == 1 && groups.size() == 1 &&
+        brk_step = brk_fn && brk_layers > 0 && whole == nullptr && par && !lm && !flows && !logits_all && !lent && run.T.size() <= 2 && groups.size() == 1 &&
                            groups[0].mem.size() == devs.size() ? brk_layers : 0;
         struct BrkEnd {
             int& step;
