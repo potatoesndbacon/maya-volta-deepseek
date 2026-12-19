@@ -74,7 +74,7 @@ about six minutes with `--jobs 20`, with the same output bytes.
 `般若`) or a fragment such as `alc`, `ALSE`, `oplastic`. It usually appeared where a number was due after `5, `
 inside lists like `iv(2, 5), iv(7, 9)`. The model typically noticed and corrected itself a token or two later.
 
-**What it is.** It is a fault in the engine, not something in the 1214 weights. With DSpark, the full model checks a
+**What it is.** It is a fault in the drafter and 1214's interaction with relaxed drafting. With DSpark, the full model checks a
 window of drafted tokens in one multi-row pass. Now and then one row of that pass comes out flat: its top token has
 only 2-4% probability, and it is always followed by the same tail of junk tokens. The same position computed as an
 ordinary one-token step, or through the prompt path, gives a confident answer (`1` at 80-97% in the captured cases).
