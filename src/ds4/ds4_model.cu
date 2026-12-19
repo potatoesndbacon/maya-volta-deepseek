@@ -1084,6 +1084,7 @@ struct Worker {
     std::condition_variable cv;
     std::function<void()> job;
     bool busy = false, quit = false;
+    bool parked = false;   // (park(): in the middle of a job, open to others until resume())
     // (spin_us, MAYA_DS4_WORKER_SPIN_US, 300: that long awake after a job before it sleeps, and its waiter before it does - a
     //  round's steps follow one another)
     std::atomic<unsigned> given{0}, done{0};
@@ -1143,7 +1144,41 @@ struct Worker {
     }
     bool idle() {
         std::lock_guard<std::mutex> lk(mu);
-        return !busy;
+        return !busy && !parked;
+    }
+    // (DS4_READ_BREAK) on the worker's own thread, inside a job: other jobs run here, as on a free worker, until resume()
+    void park() {
+        std::unique_lock<std::mutex> lk(mu);
+        parked = true;
+        busy = false;
+        done.store(given.load(std::memory_order_relaxed), std::memory_order_release);
+        cv.notify_all();
+        for (;;) {
+            cv.wait(lk, [&] { return quit || !parked || job != nullptr; });
+            if (job == nullptr) return;   // (resumed: busy again with the job it was in - or the engine ends)
+            std::function<void()> j = std::move(job);
+            job = nullptr;
+            lk.unlock();
+            j();
+            lk.lock();
+            busy = false;
+            done.store(given.load(std::memory_order_relaxed), std::memory_order_release);
+            cv.notify_all();
+        }
+    }
+    bool is_parked() {
+        std::lock_guard<std::mutex> lk(mu);
+        return parked;
+    }
+    void resume() {   // (from the thread that gave the jobs, each waited for)
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!parked) return;
+            parked = false;
+            busy = true;
+            given.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_all();
     }
     void stop() {
         {
@@ -1276,6 +1311,43 @@ struct Model::Impl {
     // a Stop, but the chunks before it stay read - feed() returns true with fed() the tokens it took.  One GPU too ends
     // at a chunk there, never mid-chunk (halt_now), unless a Stop follows
     std::function<bool()> yield_to;
+    // (Model::set_read_break) brk_fn every brk_layers layers; brk_step: this run's (0: none, set before its threads
+    // start); in_break: rounds run in the middle of a chunk, whose copies go by the slots as its run planned them
+    std::function<void()> brk_fn;
+    int brk_layers = 0, brk_step = 0;
+    bool in_break = false;
+    std::vector<float> brk_taps;
+    // the devices parked at a layer: the rounds, then the chunk's state as it was
+    bool break_rounds(std::string& err) {
+        const auto sync = [&] {
+            for (Dev& d : devs) {
+                CK(cudaSetDevice(d.id));
+                CK(cudaStreamSynchronize(d.st));
+            }
+            return true;
+        };
+        if (!sync()) return false;   // (the drafter's taps the chunk wrote so far are in h_taps)
+        const size_t nt = h_taps != nullptr && g.n_mtp > 0 ? (size_t) tap_cap * g.d_targets.size() * (size_t) g.dim : 0;
+        brk_taps.resize(nt);
+        if (nt > 0) std::memcpy(brk_taps.data(), h_taps, nt * sizeof(float));
+        const int b = sq_bound, nl = n_logits;
+        const bool la = logits_all, pw = prof_window, pc = prof_chunk;
+        const unsigned bm = gg::iq::bundle_mask;
+        in_break = true;
+        brk_fn();
+        in_break = false;
+        miss_drain();
+        seq_bind(b);
+        if (!sqs.empty()) seq_point(b);   // (its buffers, whatever the rounds pointed the layers at)
+        n_logits = nl;
+        logits_all = la;
+        prof_window = pw;
+        prof_chunk = pc;
+        gg::iq::bundle_mask = bm;
+        if (!sync()) return false;   // (the rounds' seeding has read the taps)
+        if (nt > 0) std::memcpy(h_taps, brk_taps.data(), nt * sizeof(float));
+        return true;
+    }
     std::atomic<bool> yielding{false};
     // a run a yield may end: no device starts chunk k before chunk k - (the stages + kYieldSlack) is through every
     // layer - the stages all still busy, and the chunks a yield waits for no more than that (a device's host otherwise
@@ -13218,6 +13290,7 @@ struct Model::Impl {
     }
     void cache_tick(int T) {
         miss_drain();
+        if (in_break) return;   // (DS4_READ_BREAK: a chunk is half through, its copies planned by the slots as they are)
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -20663,6 +20736,12 @@ struct Model::Impl {
                 if (!run.runs(k, il)) continue;
                 if (trace && !c.flow && tr_ev.size() == 2 + 2 * (size_t) k) tr_rec(s);
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                if (brk_step > 0 && (il + 1) % brk_step == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
+                    c.at.store("paused between two layers for the other conversations' rounds", std::memory_order_relaxed);
+                    workers[(size_t) di]->park();
+                    cudaSetDevice(d.id);
+                    c.at.store("putting the chunk's layers on its streams", std::memory_order_relaxed);
+                }
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 // the hand-off, once the next group took the chunk before last (the chunks it takes: past the yoco
@@ -22299,6 +22378,16 @@ struct Model::Impl {
         // (a part with more to come: the next part's first chunk's Engram rows asked for now, behind the run's own -
         //  this thread only waits for the devices meanwhile)
         const bool ahead_next = whole != nullptr && !run_end;
+        // (DS4_READ_BREAK: one chunk over one group of every device, its buffers its own, no layer-major flow)
+        bool flows = false;
+        for (const auto& c : chunks) flows = flows || (c != nullptr && c->flow);
+        brk_step = brk_fn && brk_layers > 0 && whole == nullptr && par && !lm && !flows && !logits_all && !lent && run.T.size() == 1 && groups.size() == 1 &&
+                           groups[0].mem.size() == devs.size() ? brk_layers : 0;
+        struct BrkEnd {
+            int& step;
+            ~BrkEnd() { step = 0; }
+        } brk_end_{brk_step};
+        std::string brk_err;
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
@@ -22324,6 +22413,19 @@ struct Model::Impl {
         for (;;) {
             bool all = true;
             for (auto& w : workers) all = all && w->idle();
+            if (brk_step > 0 && !all) {
+                size_t np = 0;
+                bool gone = false;   // (a device that failed and left: nobody waits at a layer for it)
+                for (auto& w : workers) {
+                    if (w->is_parked()) ++np;
+                    else gone = gone || w->idle();
+                }
+                if (np == workers.size() || (np > 0 && gone)) {
+                    if (!gone && !stopping && brk_err.empty() && !(cancel && cancel())) (void) break_rounds(brk_err);
+                    for (auto& w : workers) w->resume();
+                    continue;
+                }
+            }
             // a Stop, or a yield (a chunk run layer by layer has no chunk to end at; every row's logits: tests): the
             // devices end the run early
             const bool stop = !all && !stopping && cancel && cancel();
@@ -22353,6 +22455,15 @@ struct Model::Impl {
                 const char* v = std::getenv("DS4_RUN_POLL_MS");
                 return v != nullptr ? std::max(1, std::min(50, std::atoi(v))) : 50;
             }();
+            if (brk_step > 0) {   // (a pause is noticed at once; the progress at the pace of the polls below)
+                for (int i = 0; i < 100; ++i) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    bool wake = true;
+                    for (auto& w : workers) wake = wake && (w->is_parked() || w->idle());
+                    if (wake) break;
+                }
+                continue;
+            }
             for (int waited = 0; waited < 50; waited += run_poll) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(run_poll));
                 if (run_poll >= 50) break;
@@ -22376,6 +22487,10 @@ struct Model::Impl {
                 err = e;
                 return false;
             }
+        if (!brk_err.empty()) {
+            err = "between two layers of a prompt: " + brk_err;
+            return false;
+        }
         const bool yielded = yielding.load(std::memory_order_acquire);
         for (const std::string& e : errs)
             if (e == kHalted && !yielded) {
@@ -25012,6 +25127,10 @@ int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size())
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_yield(std::function<bool()> f) { p_->yield_to = std::move(f); }
+void Model::set_read_break(int layers, std::function<void()> f) {
+    p_->brk_layers = f ? std::max(0, layers) : 0;
+    p_->brk_fn = std::move(f);
+}
 int Model::fed() const { return p_->fed_n; }
 bool Model::cancelled() const { return p_->halted; }
 bool Model::broken() { return p_->broken(); }

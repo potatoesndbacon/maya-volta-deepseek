@@ -2312,6 +2312,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                                        : (size_t) m.feed_unit();
         const int read_rounds = env_count("MAYA_DS4_READ_ROUNDS", kReadRounds);
         const double read_share = std::min(env_count("MAYA_DS4_READ_SHARE", 0), kReadShareMax) / 100.0;
+        // MAYA_DS4_READ_BREAK=<layers> (DS4_READ_BREAK; 0, the default: off): beside running answers a piece pauses after
+        // every that many layers and they write a round there - with a share, rounds for that share of the piece's time so
+        // far, unless the piece is the prompt's last (its first token is waited for: a round a pause)
+        const int read_break = [&] {
+            const int n = env_count("MAYA_DS4_READ_BREAK", 0);
+            if (n > 0)
+                std::fprintf(stderr, "maya-ds4: DS4_READ_BREAK=%d: running answers write between every %d layers of a prompt "
+                                     "piece\n", n, n);
+            return n;
+        }();
+        std::function<void()> round_in_piece;   // (a round of every answer running: round_turn, below)
+        int brk_rounds = 0;                     // (the last piece's rounds within it, and their time)
+        double brk_ms = 0;
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -2400,9 +2413,32 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             bind(a.seq);
             const long long rid = a.r.rid;
             if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
+            brk_rounds = 0;
+            brk_ms = 0;
+            if (read_break > 0 && piece > 0 && !yield && round_in_piece) {
+                const bool last = a.r.ids.size() - a.P.done <= piece;
+                const double t_piece = now_ms();
+                const auto writes = [&] {
+                    return std::any_of(acts.begin(), acts.end(),
+                                       [](const std::unique_ptr<Act>& x) { return !x->reading && !x->done; });
+                };
+                if (writes())
+                    m.set_read_break(read_break, [&, last, t_piece, writes] {
+                        const double read_ms = now_ms() - t_piece - brk_ms;
+                        for (int i = 0; writes() && (i == 0 || (!last && brk_ms < read_ms * read_share / (1.0 - read_share)));
+                             ++i) {
+                            const double t = now_ms();
+                            round_in_piece();
+                            brk_ms += now_ms() - t;
+                            ++brk_rounds;
+                        }
+                        bind(a.seq);
+                    });
+            }
             const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
                                            piece);
             m.set_yield(nullptr);
+            m.set_read_break(0, nullptr);
             if (!read) {
                 a.ended = a.done = true;
                 return;
@@ -2835,6 +2871,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
             }
         };
+        round_in_piece = round_turn;
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
@@ -2865,9 +2902,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (!read_line.empty() && (!answering || piece_due())) {
                     const double t = now_ms();
                     read_turn_next(answering);
-                    if (answering) piece_ms = now_ms() - t;
-                    rounds = 0;
-                    rounds_ms = 0;
+                    if (answering) piece_ms = now_ms() - t - brk_ms;
+                    rounds = brk_rounds;   // (DS4_READ_BREAK: those within the piece; else 0)
+                    rounds_ms = brk_ms;
                 } else if (answering) {
                     const double t = now_ms();
                     round_turn();
