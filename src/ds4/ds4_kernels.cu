@@ -385,6 +385,57 @@ __device__ __forceinline__ float hc_mix_value(const float* __restrict__ h, const
     ss = block_sum(ss);
     return acc * rsqrtf(ss / (float) hcdim + eps);
 }
+// (DS4_HC_PART) hc_mix_kernel's sums by warp: a block of hc_mix_value has 8 warps, and here warp w of mix m's block is any
+// warp - M mixes each, the row's values read once for them - which leaves its warp_sum in parts[t][8 m + w] (the squares'
+// in parts[t][8 n_mix + w], the same for every mix).  hc_parts_mix then adds the eight as block_sum does: the same bits
+template <int M>
+__global__ void __launch_bounds__(32) hc_mix_part_kernel(const float* __restrict__ h, const float* __restrict__ fn,
+                                                              int hcdim, int n_mix, int stride, float* __restrict__ parts) {
+    const int g = blockIdx.x, t = blockIdx.y, w = g & 7, m0 = (g >> 3) * M;
+    if (m0 >= n_mix) return;
+    const float* x = h + (size_t) t * hcdim;
+    float acc[M], ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < M; ++i) acc[i] = 0.0f;
+    const int tid = w * 32 + (threadIdx.x & 31);
+    for (int k = tid * 4; k < hcdim; k += kThreads * 4) {
+        const float4 hv = *(const float4*) (x + k);
+#pragma unroll
+        for (int i = 0; i < M; ++i) {
+            const float4 wv = *(const float4*) (fn + (size_t) (m0 + i) * hcdim + k);
+            acc[i] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+        }
+        if (m0 == 0) ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+    }
+    float* o = parts + (size_t) t * stride;
+#pragma unroll
+    for (int i = 0; i < M; ++i) {
+        const float v = warp_sum(acc[i]);
+        if ((threadIdx.x & 31) == 0) o[(m0 + i) * 8 + w] = v;
+    }
+    if (m0 == 0) {
+        const float v = warp_sum(ss);
+        if ((threadIdx.x & 31) == 0) o[n_mix * 8 + w] = v;
+    }
+}
+// one warp: a row's mixes from its parts (block_sum's second step: lanes 8 .. 31 added zeros), into mx (shared)
+__device__ __forceinline__ void hc_parts_mix(const float* __restrict__ parts, int n_mix, int hcdim, float eps, float* mx) {
+    const int lane = threadIdx.x & 31;
+    auto tree = [&](float v) {
+        v += 0.0f;
+#pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        return v;
+    };
+    const float ss = tree(parts[n_mix * 8 + (lane & 7)]);
+    const float inv = rsqrtf(ss / (float) hcdim + eps);
+    for (int m = 0; m < n_mix; m += 4) {
+        const int i = m + (lane >> 3);
+        const float v = tree(i < n_mix ? parts[i * 8 + (lane & 7)] : 0.0f);
+        if ((lane & 7) == 0 && i < n_mix) mx[i] = v * inv;
+    }
+    __syncwarp();
+}
 __global__ void __launch_bounds__(kThreads) hc_mix_kernel(const float* __restrict__ h, const float* __restrict__ fn,
                                                           int hcdim, float eps, float* __restrict__ mixes) {
     pdl_wait();
@@ -590,8 +641,13 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
         return;
     }
     if (threadIdx.x >= 32) return;
+    __shared__ float part_mix[32];
     const int lane = threadIdx.x, hc = a.hc;
     const float* mx = a.mixes + 32 * t;
+    if (a.parts != nullptr) {   // (DS4_HC_PART: hc_mix_part ran, its sums joined here)
+        hc_parts_mix(a.parts + (size_t) a.part_stride * t, (2 + hc) * hc, hc * a.dim, a.eps, part_mix);
+        mx = part_mix;
+    }
     float* pre = a.pre + 8 * t;
     float* post = a.post + 8 * t;
     float* comb = a.comb + 64 * t;
@@ -4829,6 +4885,12 @@ bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f
 void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_kernel, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes);
 }
+void hc_mix_part(const float* h, const float* fn, int hcdim, int n_mix, int T, float* parts, cudaStream_t s) {
+    // (a V100S, the pair with hc_split_pre_norm: a mix a warp is the best to 6 rows, 9-13% less time; three from there,
+    //  21% at 8, 28% at 12)
+    if (T <= 6) hc_mix_part_kernel<1><<<dim3(8 * n_mix, T), 32, 0, s>>>(h, fn, hcdim, n_mix, kHcParts, parts);
+    else hc_mix_part_kernel<3><<<dim3(8 * (n_mix / 3), T), 32, 0, s>>>(h, fn, hcdim, n_mix, kHcParts, parts);
+}
 void hc_split(const float* mixes, const float* scale, const float* base, int hc, int iters, float hc_eps, int T,
               float* pre, float* post, float* comb, cudaStream_t s) {
     pdl_launch(hc_split_kernel, T, 32, 0, s, mixes, scale, base, hc, iters, hc_eps, pre, post, comb);
@@ -5662,18 +5724,32 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             const char* v = std::getenv("MAYA_DS4_ATTN_LINEAR");
             return v && std::atoi(v) == 1;
         }();
+        // (DS4_FIN_FOLD=2: the finish in the linear kernel; where that one does not go, the kernels as without a finish)
+        const bool lfin = fin != nullptr && fin_fold_linear && fin->pdst == nullptr && fin->q8 == nullptr &&
+                          fin->dst == nullptr && fin->w == nullptr && fin->vpp == heads && heads > 0 &&
+                          T <= 4;   // (5 and 6 rows: more blocks than multiprocessors, and slower with it - V100S)
+        if (fin_fold_linear && !lfin) fin = nullptr;
         if (linear && (gguf::iq::bundle_mask & (1u << 29)) && d == 512 && heads == 16 &&
-            T >= 1 && T <= 6 && !a.gen && (T == 1 || fin == nullptr)) {
+            T >= 1 && T <= 6 && !a.gen && (T == 1 || fin == nullptr || lfin)) {
             bool fits = (((uintptr_t) win | (uintptr_t) scr->rows) & 15u) == 0;
             for (int t = 0; t < T; ++t)
                 fits &= a.win0[t] >= 0 && a.nwin[t] == 128 && a.nsel[t] >= 0 &&
                         a.nsel[t] <= 512 && a.nsel[t] <= sel_stride && a.nsel[t] <= scr->cap;
+            if (fits && lfin) {
+                FinishRows fr;
+                for (int t = 0; t < T; ++t) fr.pos[t] = fin->pos + t * fin->pos_step;
+                pdl_launch(linear_attn_fin, dim3(heads, T), 256, 0, s, q, win, scr->rows, scr->cap,
+                           a, sink, heads, scale, out, *fin, fr);
+                if (fin_done != nullptr) *fin_done = true;
+                return;
+            }
             if (fits) {
                 pdl_launch(linear_attn, dim3(heads, T), 256, 0, s, q, win, scr->rows, scr->cap,
                            a, sink, heads, scale, out);
                 return;
             }
         }
+        if (fin_fold_linear) fin = nullptr;
         static const bool reg = [] {
             const char* v = std::getenv("MAYA_DS4_ATTN_REG");
             return v && std::atoi(v) == 1;
@@ -5723,9 +5799,11 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 
 // (DS4_MULTI_ATTN) sparse_attn's few-queries launches for rows of several conversations: the unpack with each row's own
 // cache, then the kernel sparse_attn takes for a run of one query or of a few - each block (head, row) as there
+bool fin_fold_linear = false;
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
-                      cudaStream_t s, bool one, const AttnScratch* scr) {
+                      cudaStream_t s, bool one, const AttnScratch* scr, const Finish* fin, const FinishRows* fr,
+                      bool* fin_done) {
     if (d != 512 || a.gen != 0 || T < 1 || T > kWin || !attn_scr_fits(T, sel_stride, scr)) return false;
     pdl_launch(unpack_sel_rows_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, c, sel, sel_stride, a, scr->cap,
                scr->rows);
@@ -5739,6 +5817,12 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
         for (int t = 0; t < T; ++t)
             fits &= a.win0[t] >= 0 && a.nwin[t] == 128 && a.nsel[t] >= 0 && a.nsel[t] <= 512 && a.nsel[t] <= sel_stride &&
                     a.nsel[t] <= scr->cap;
+        if (fits && fin != nullptr && fr != nullptr && fin_done != nullptr) {
+            pdl_launch(linear_attn_fin, dim3(heads, T), 256, 0, s, q, win, scr->rows, scr->cap, a, sink, heads, scale, out,
+                       *fin, *fr);
+            *fin_done = true;
+            return true;
+        }
         if (fits) {
             pdl_launch(linear_attn, dim3(heads, T), 256, 0, s, q, win, scr->rows, scr->cap, a, sink, heads, scale, out);
             return true;

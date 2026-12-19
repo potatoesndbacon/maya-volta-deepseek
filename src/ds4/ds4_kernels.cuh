@@ -120,7 +120,13 @@ struct HcFuse {
     float* x = nullptr;
     int8_t* q = nullptr;
     float* qd = nullptr;
+    const float* parts = nullptr;   // (DS4_HC_PART) hc_mix_part's, part_stride a row, in place of mixes; eps is the mix's
+    int part_stride = 0;
 };
+/// (DS4_HC_PART) hc_mix's sums by warp, with no barrier in the kernel and the row's state read once for several mixes:
+/// parts [T][kHcParts], which hc_split_pre_norm (its f.parts) joins in block_sum's order - hc_mix's bits.  n_mix 24 (hc 4)
+constexpr int kHcParts = 25 * 8;
+void hc_mix_part(const float* h, const float* fn, int hcdim, int n_mix, int T, float* parts, cudaStream_t s);
 /// T rows (DS4_HC_FUSE=2: a decode window's): row t's at hc_split's / hc_pre_norm's / q8's strides - mixes + 32 t,
 /// pre / post / pre_copy + 8 t, comb + 64 t, h + hc dim t, mix + 8 t, x / q + dim t, qd + dim / 32 t
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
@@ -315,7 +321,11 @@ struct AttnCkv {
 };
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
-                      cudaStream_t s, bool one, const AttnScratch* scr);
+                      cudaStream_t s, bool one, const AttnScratch* scr, const Finish* fin = nullptr,
+                      const struct FinishRows* fr = nullptr, bool* fin_done = nullptr);
+/// (DS4_FIN_FOLD=2) the output's finish in the linear attention kernel (linear_attn_fin), and only there: elsewhere the
+/// kernels a call without a finish takes.  sparse_attn_rows: row t's vectors at position fr->pos[t]; *fin_done set when done
+extern bool fin_fold_linear;
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:

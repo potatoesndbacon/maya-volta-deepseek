@@ -85,12 +85,9 @@ __device__ __forceinline__ void linear_tile(const uint16_t* __restrict__ kv, int
 }
 
 // The first two tiles are complete. Only the selected rows can have a short tail.
-__global__ void __launch_bounds__(256) linear_attn(const float* __restrict__ q, const uint16_t* __restrict__ win,
+__device__ __forceinline__ void linear_attn_vec(const float* __restrict__ q, const uint16_t* __restrict__ win,
     const uint16_t* __restrict__ ckv, int cap, AttnRows ar, const float* __restrict__ sink, int heads,
-    float scale, float* __restrict__ out) {
-    pdl_wait();
-    pdl_trigger();
-    const int h = blockIdx.x, t = blockIdx.y;
+    float scale, float* __restrict__ out, int h, int t) {
     const int off = (t * heads + h) * 512;
     const uint16_t* window = win + (size_t) ar.win0[t] * 512;
     const uint16_t* sel = ckv + (size_t) t * cap * 512;
@@ -114,4 +111,23 @@ __global__ void __launch_bounds__(256) linear_attn(const float* __restrict__ q, 
     const float d = den + expf(sink[h] - mx);
     out[off + 2 * threadIdx.x] = o0 / d;
     out[off + 2 * threadIdx.x + 1] = o1 / d;
+}
+__global__ void __launch_bounds__(256) linear_attn(const float* __restrict__ q, const uint16_t* __restrict__ win,
+    const uint16_t* __restrict__ ckv, int cap, AttnRows ar, const float* __restrict__ sink, int heads,
+    float scale, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    linear_attn_vec(q, win, ckv, cap, ar, sink, heads, scale, out, blockIdx.x, blockIdx.y);
+}
+// (DS4_FIN_FOLD=2) ... and the output vector's finish (finish_kernel<false>'s, row t at position fr.pos[t]) in the block
+__global__ void __launch_bounds__(256) linear_attn_fin(const float* __restrict__ q, const uint16_t* __restrict__ win,
+    const uint16_t* __restrict__ ckv, int cap, AttnRows ar, const float* __restrict__ sink, int heads,
+    float scale, float* out, Finish fin, FinishRows fr) {
+    pdl_wait();
+    pdl_trigger();
+    const int h = blockIdx.x, t = blockIdx.y;
+    linear_attn_vec(q, win, ckv, cap, ar, sink, heads, scale, out, h, t);
+    __syncthreads();
+    const long long v = (long long) t * heads + h;
+    finish_vec<false>(out + v * 512, 512, fin, fr.pos[t], nullptr, v);
 }
