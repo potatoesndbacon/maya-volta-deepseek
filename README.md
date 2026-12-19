@@ -262,23 +262,27 @@ Tokens per second. A is the request whose first token came first.
 
 | Prompt tokens | Concurrency 1 prefill | C1 decode | Concurrency 2 prefill A / B | C2 aggregate prefill | C2 decode A / B | C2 aggregate decode |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 2,048 | 1,043.6 | 116.2 | 992.6 / 524.3 | 1,025.2 | 34.5 / 72.9 | 69.0 |
-| 8,192 | 1,471.8 | 113.6 | 898.8 / 744.6 | 1,474.0 | 34.3 / 70.5 | 67.0 |
-| 16,384 | 1,600.4 | 131.4 | 881.3 / 798.6 | 1,587.8 | 33.1 / 70.1 | 65.5 |
-| 32,768 | 1,652.0 | 129.8 | 858.8 / 816.8 | 1,627.3 | 32.4 / 75.3 | 64.7 |
-| 65,536 | 1,643.1 | 124.2 | 831.9 / 811.2 | 1,617.9 | 32.2 / 72.5 | 64.3 |
-| 131,072 | 1,564.7 | 114.7 | 774.4 / 764.1 | 1,525.8 | 30.0 / 66.1 | 57.7 |
-| 262,144 | 1,384.4 | 111.4 | 684.2 / 679.8 | 1,357.8 | 26.5 / 66.0 | 52.9 |
-| 524,152 | 1,118.7 | 104.9 | 554.8 / 553.1 | 1,104.4 | 22.4 / 60.7 | 44.8 |
+| 2,048 | 1,060.4 | 154.5 | 1,000.2 / 547.6 | 1,059.6 | 80.0 / 77.2 | 157.3 |
+| 8,192 | 1,561.0 | 131.6 | 929.6 / 771.5 | 1,522.4 | 72.6 / 69.8 | 143.1 |
+| 16,384 | 1,675.1 | 142.3 | 921.8 / 832.4 | 1,655.7 | 70.8 / 70.2 | 142.6 |
+| 32,768 | 1,739.4 | 141.9 | 897.4 / 852.5 | 1,696.8 | 75.5 / 69.6 | 141.3 |
+| 65,536 | 1,728.5 | 138.4 | 868.2 / 845.3 | 1,686.8 | 73.6 / 61.8 | 135.4 |
+| 131,072 | 1,632.8 | 119.7 | 803.6 / 793.2 | 1,583.0 | 69.3 / 69.6 | 138.9 |
+| 262,144 | 1,445.1 | 129.6 | 709.6 / 705.2 | 1,408.1 | 69.4 / 55.7 | 125.1 |
+| 523,760 | 1,155.3 | 122.2 | 568.9 / 564.3 | 1,126.4 | 77.7 / 48.1 | 125.9 |
 
-524,152 is the longest prompt that leaves room for 128 tokens of output in a 524,288-token place.
+Measured 18 December with `DS4_DOWN_2D=1`, 512 tokens written per request, medians of three runs up to 32,768 and one run above.
+523,760 tokens leaves room for those 512 in a 524,288-token place.
 
-Aggregate rates are not the sum of A and B. Prefill: the prompt tokens read, from the start of the first request to the last first
-token. Decode: all tokens written, from the first first token to the end of the last request. A's decode is low because it starts
-writing while the end of B's prompt is still being read.
+Prefill, aggregate: the prompt tokens read, from the start of the first request to the last first token. Decode with two requests
+counts only the time in which both write, so the aggregate is close to the sum of A and B, but medians of separate runs need not add up.
 
-The previous table (13 November, the 1017 weights, an older build) used the same prompts with one sample a cell. One request alone
-now reads prompts 31 to 44% faster at 2K to 512K. Those engines had places of 1,048,576 tokens and also read a
+The table before this one had 34.5 / 72.9 and 69.0 in aggregate at 2,048: it wrote 128 tokens a request and counted
+the seconds in which A waits while the end of B's prompt is read. That wait is real (about 2 seconds at 2,048, up to 9 at 523,760),
+but in so short an answer it hid the writing speed.
+
+The November table (13 November, the 1017 weights, an older build) used the same prompts with one sample a cell. One request alone
+now reads prompts 38 to 46% faster at 2K to 512K; its figures for two requests writing were counted the old way and do not compare. Those engines had places of 1,048,576 tokens and also read a
 1,048,440-token prompt: 542.9 prefill and 68.3 decode alone. A pair of them decoded at 15.9 in aggregate; this README said 38.5 by mistake.
 
 ### Estimate: the same table at a regular V100's memory speed
@@ -291,14 +295,14 @@ prompts over 26K, two requests at once, and a V100's lower top core clock.
 
 | Prompt tokens | Concurrency 1 prefill | C1 decode | Concurrency 2 prefill A / B | C2 aggregate prefill | C2 decode A / B | C2 aggregate decode |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 2,048 | 923 | 97 | 878 / 464 | 906 | 29 / 61 | 58 |
-| 8,192 | 1,301 | 95 | 795 / 658 | 1,303 | 29 / 59 | 56 |
-| 16,384 | 1,397 | 110 | 769 / 697 | 1,386 | 28 / 59 | 55 |
-| 32,768 | 1,442 | 109 | 749 / 713 | 1,420 | 27 / 63 | 54 |
-| 65,536 | 1,434 | 104 | 726 / 708 | 1,412 | 27 / 61 | 54 |
-| 131,072 | 1,365 | 96 | 676 / 667 | 1,331 | 25 / 55 | 48 |
-| 262,144 | 1,208 | 93 | 597 / 593 | 1,185 | 22 / 55 | 44 |
-| 524,152 | 976 | 88 | 484 / 483 | 964 | 19 / 51 | 38 |
+| 2,048 | 938 | 130 | 884 / 484 | 937 | 67 / 65 | 132 |
+| 8,192 | 1,380 | 110 | 822 / 682 | 1,346 | 61 / 59 | 120 |
+| 16,384 | 1,462 | 119 | 804 / 726 | 1,445 | 59 / 59 | 120 |
+| 32,768 | 1,518 | 119 | 783 / 744 | 1,481 | 63 / 58 | 119 |
+| 65,536 | 1,508 | 116 | 758 / 738 | 1,472 | 62 / 52 | 114 |
+| 131,072 | 1,425 | 100 | 701 / 692 | 1,381 | 58 / 58 | 117 |
+| 262,144 | 1,261 | 109 | 619 / 615 | 1,229 | 58 / 47 | 105 |
+| 523,760 | 1,008 | 103 | 496 / 492 | 983 | 65 / 40 | 106 |
 
 ## Added an Undo Log: faster prefill for tail edits and repeated edits in context
 
