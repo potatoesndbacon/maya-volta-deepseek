@@ -1288,8 +1288,8 @@ same. Not on a wave64 build (gfx908).
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_HC_FUSE` | off (0) | `1`: a decoded token's HC split and norm in one launch, the attention input rounded to int8 there; `2`: a verify window's rows too, and the FFN input rounded for the shared expert (the same bits, checked at load) |
-| `MAYA_DS4_HC_ONE` | off (0) | `1` (needs `MAYA_DS4_HC_FUSE=2` and `MAYA_DS4_TP4_POST=1`; four V100-class cards, rounds of 1-6 rows): each all-reduce also runs the HC mix and norm after it, and the split before it beside its exchange (the same bits; tried standalone, 40 to 23 us a half layer at one row) |
-| `MAYA_DS4_ROUTE_SIDE` | off (0) | `1` (needs `MAYA_DS4_HC_FUSE=2`, `MAYA_DS4_DECODE_TRIM` 1 and `MAYA_DS4_ROUTE_RANK=1`; four cards, rounds of 1-6 rows, a BF16 router of 384 experts): the routing (dots, picks, missed-expert fetch) and the shared expert run side by side in three launches, and the first card sends its picks to the CPU in one ordered write. The same bits. Cases it does not cover take the old launches. |
+| `MAYA_DS4_HC_ONE` | off (0) | `1` (needs `MAYA_DS4_HC_FUSE=2` and `MAYA_DS4_TP4_POST=1`; four V100-class cards, rounds of 1-6 rows): each all-reduce also runs the HC mix and norm after it, and the split before it beside its exchange (the same bits; on four V100S 3.5% less time a round for one conversation, 2.2% for two) |
+| `MAYA_DS4_ROUTE_SIDE` | off (0) | `1` (needs `MAYA_DS4_HC_FUSE=2`, `MAYA_DS4_DECODE_TRIM` 1 and `MAYA_DS4_ROUTE_RANK=1`; four cards, rounds of 1-6 rows, a BF16 router of 384 experts): the routing (dots, picks, missed-expert fetch) and the shared expert run side by side in three launches, and the first card sends its picks to the CPU in one ordered write. The same bits. Cases it does not cover take the old launches. On four V100S, with `MAYA_DS4_HC_ONE=1`, 2.4% less time a round for one conversation (3.5% at one row, no clear change at 4-6) and 1.6% for two. |
 | `MAYA_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `DS4_AHEAD` 1, the default) |
 
 ## DeepSeek: the router's weights in BF16
@@ -1895,6 +1895,21 @@ cards, the crossing will be elsewhere: measure it before changing the value.
 | Setting | Default | |
 | --- | --- | --- |
 | `DS4_CHUNK_MIN` | `512` (`2` where every device's layers stream their experts) | the fewest new tokens read by the chunked path |
+
+## DeepSeek: faster prompts, shared rounds and shorter pauses (opt-in, December 2026)
+
+Off by default, on in the recorded production settings except `MAYA_DS4_DRAFT_REST`. Measured on four V100S at 150 W (TP4),
+DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, most by taking turns with the old path inside one engine. Other cards will differ.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `DS4_DOWN_2D` | `0` | `1` (with `DS4_DOWN_ZC`): a streamed expert's down-projection columns come out of pinned RAM by the GPU's copy engine, not by a kernel that slows down beside the prompt's math. The same bytes, checked once a GPU at load (a difference keeps the kernel). Prompts read about 5-6% faster |
+| `MAYA_DS4_WIDE_ROUNDS` | `0` | `1`: rounds that two conversations share (7-12 rows) also take the paths tuned for one conversation's 6 rows or fewer: the exchange, routing, expert grouping and attention. 6.3% less time a shared round |
+| `MAYA_DS4_Q8_WIDE` | `0` | `1`: the uniform Q8_0 kernels for 7-12 rows too (needs `MAYA_DS4_Q8_UNIFORM=1`). The same bits; 1.2% less time a round with two conversations |
+| `MAYA_DS4_SHARED_BALANCE` | `0` | `1` (four GPUs, with `DS4_TP_GGUF_UNEVEN`): the GPU with the odd block of the routed experts takes less of the shared expert. 1.4% less time a round for one conversation, 1.5% for two |
+| `MAYA_DS4_READ_BREAK` | `0` | `<layers>`: while a piece of another conversation's prompt is read, the running answers write a round after every that many layers. At `5` the longest pause went from 1.3-2.8 s to 0.3-0.65 s, the other prompt's first word about as soon as before |
+| `MAYA_DS4_LOOKUP_MIN` | none | `0` to `0.99`: drafts copied from the context are verified only at match lengths that have held at least this often, the floor `--dspark-conf` sets for the drafter's own. `0.7` in use |
+| `MAYA_DS4_DRAFT_REST` | `1` | `0`: draft again right after a round with no draft confident enough, instead of resting a round. No gain was shown; not in use |
 
 ## DeepSeek: integrated GPUs
 

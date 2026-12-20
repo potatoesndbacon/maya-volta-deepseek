@@ -1,7 +1,7 @@
 # Feature flags and production state
 
 Compared against official v1.1.60 `8b0a449c599fbb370a1dcc0979ae7c84d4310529`. The values in use were read from the live
-engine on 14 December 2026, the settings file again on 18 December ([`production-settings.json`](production-settings.json)). Unset means not configured.
+engine on 14 December 2026, the settings file again on 20 December ([`production-settings.json`](production-settings.json)). Unset means not configured.
 [`FLAG-OCCURRENCES.md`](FLAG-OCCURRENCES.md) gives the source lines. Some are upstream settings, not additions here.
 
 ## Added 9-14 December 2026
@@ -15,6 +15,14 @@ process. Each kernel gives the same bits as the one it replaces. Gains are what 
 | `MAYA_DS4_INDEX_FAST` | Faster key decoding for the above, 6 rows or fewer. | 23 | `1` |
 | `DS4_DOWN_ZC` | Prompt reading: streamed down-projection columns gathered by the GPU out of pinned RAM, this many blocks. | - | `16` |
 | `DS4_CHUNK_MIN` | Prompt reading (upstream setting): the fewest new tokens that take the chunked path; fewer go through windows of 16. Default 512. Follow-ups of 200-450 tokens read 34-46% faster at 96; see [SETTINGS.md](../docs/SETTINGS.md). | - | `96` |
+| `DS4_DOWN_2D` | Prompt reading: those columns by the copy engine. Prompts 5-6% faster. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
+| `MAYA_DS4_WIDE_ROUNDS` | The one-conversation fast paths for rounds two conversations share. 6.3% less time a shared round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
+| `MAYA_DS4_Q8_WIDE` | Uniform Q8_0 kernels for 7-12 rows. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
+| `MAYA_DS4_SHARED_BALANCE` | Shared expert split against the routed experts' odd block. 1.4-1.5% less time a round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
+| `MAYA_DS4_READ_BREAK` | Running answers write between the layers of another prompt's piece. Longest pause 1.3-2.8 s to 0.3-0.65 s. See [SETTINGS.md](../docs/SETTINGS.md). | - | `5` |
+| `MAYA_DS4_LOOKUP_MIN` | The confidence floor for drafts copied from the context. See [SETTINGS.md](../docs/SETTINGS.md). | - | `0.7` |
+| `MAYA_DS4_HC_ONE` | Hyper-connection mix, norm and split inside the all-reduce's launch. 3.5% (one conversation) and 2.2% (two) less time a round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
+| `MAYA_DS4_ROUTE_SIDE` | Routing and shared expert side by side in three launches. 2.4% (one) and 1.6% (two) less time a round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
 | `MAYA_IQ_DN_PAIR`, `MAYA_DS4_DN_TP4` | Down-projection with four rows a warp (upstream 6fff5b9e), and its TP4 form for the 768-wide member. | 15, 16 | `1`, `1` |
 | `MAYA_DS4_Q8_UNIFORM`, `MAYA_DS4_Q8_VECTOR` | Q8_0 products without per-column checks; whole 16-byte loads. | 17, 25 | `1`, `1` |
 | `MAYA_DS4_Q8_SUBWARP` | Short Q8_0 rows, two a warp. 5-27% less kernel time; +0.2% in the engine, not shown to matter alone. | 19 | `1` |

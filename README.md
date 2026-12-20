@@ -272,7 +272,7 @@ Tokens per second. A is the request whose first token came first.
 | 523,760 | 1,155.3 | 122.2 | 568.9 / 564.3 | 1,126.4 | 77.7 / 48.1 | 125.9 |
 
 Measured 18 December with `DS4_DOWN_2D=1`, 512 tokens written per request, medians of three runs up to 32,768 and one run above.
-That switch reads prompts about 5 to 6% faster and is in a local build, not yet in this repository's source.
+That switch reads prompts about 5 to 6% faster. The other [settings added that month](docs/SETTINGS.md#deepseek-faster-prompts-shared-rounds-and-shorter-pauses-opt-in-december-2026) came after this table was measured.
 523,760 tokens leaves room for those 512 in a 524,288-token place.
 
 Prefill, aggregate: the prompt tokens read, from the start of the first request to the last first token. Decode with two requests
