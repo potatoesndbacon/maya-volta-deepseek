@@ -2,7 +2,29 @@
 
 Compared against official v1.1.60 `8b0a449c599fbb370a1dcc0979ae7c84d4310529`. The values in use were read from the live
 engine on 14 December 2026, the settings file again on 20 December ([`production-settings.json`](production-settings.json)). Unset means not configured.
-[`FLAG-OCCURRENCES.md`](FLAG-OCCURRENCES.md) gives the source lines. Some are upstream settings, not additions here.
+[`FLAG-OCCURRENCES.md`](FLAG-OCCURRENCES.md) gives the source lines as of 14 December; later settings are not in it. Some are upstream settings, not additions here.
+
+## Added 18-20 December 2026
+
+All off by default. Measured on four V100S at 150 W (TP4), 1214 UD-IQ2_XXS; [SETTINGS.md](../docs/SETTINGS.md) has the details.
+A "round" is one pass that checks drafts and writes the next tokens; its "rows" are the tokens it checks.
+
+| Setting | What it does | Default | In use |
+|---|---|---|---|
+| `MAYA_DS4_GPU_MISS` | An expert a token needs that is not in VRAM is pulled by the GPUs straight out of pinned RAM and computed there, not on the CPU. The value is the number of scratch slots a GPU; 36 covers six tokens with none of their six experts in VRAM. 5.3% less time a round in chat. | `0` (off) | `36` |
+| `MAYA_DS4_GPU_MISS_NOWAIT` | With the above: a layer whose missing experts can all be pulled does not wait for the CPU's empty answer. 1.2% less time at one row. | `0` | `1` |
+| `MAYA_DS4_GPU_MISS_BLOCKS` | How many GPU blocks share that pull. | `160` | unset |
+| `DS4_DOWN_2D` | Reading prompts, with `DS4_DOWN_ZC`: part of each expert streamed from RAM (the down projection's columns) is fetched by the GPU's copy engine, so the fetch no longer competes with the prompt's math. The same bytes, checked at load. Prompts read 5-6% faster. | `0` | `1` |
+| `DS4_CHUNK_MIN_LONG` | Reading prompts past 128K tokens of context: at least this many new tokens take the chunked path, where that is fewer than `DS4_CHUNK_MIN`. Replaced here by `DS4_CHUNK_MIN=96` at every length. | `0` (off) | unset |
+| `MAYA_DS4_WIDE_ROUNDS` | Rounds that two conversations share (7-12 rows) take the faster exchange, routing, expert grouping and attention that only 6 rows or fewer took before. 6.3% less time a shared round. | `0` | `1` |
+| `MAYA_DS4_Q8_WIDE` | The Q8_0 matrix kernels without per-column checks, for 7-12 rows too (with `MAYA_DS4_Q8_UNIFORM`). The same bits. 1.2% less time a round with two conversations. | `0` | `1` |
+| `MAYA_DS4_SHARED_BALANCE` | Four GPUs cannot split the routed experts' nine blocks evenly, so one gets an extra block. This gives that GPU less of the shared expert, which evens out the wait. 1.4% less time a round with one conversation, 1.5% with two. | `0` | `1` |
+| `MAYA_DS4_READ_BREAK` | While another conversation's prompt is read, the running answers write a round after every this many layers, instead of waiting for the whole piece. At 5 the longest pause went from 1.3-2.8 s to 0.3-0.65 s. | `0` (off) | `5` |
+| `MAYA_DS4_LOOKUP_MIN` | Drafts copied from earlier text are checked only at match lengths that have been right at least this often: for copies, the floor that `--dspark-conf` sets for the drafter. 0 to 0.99. | unset (none) | `0.7` |
+| `MAYA_DS4_DRAFT_REST` | `0`: draft again right after a round in which no draft was confident enough; `1`: rest one round first. No gain was shown for `0`. | `1` | unset |
+| `MAYA_DS4_HC_ONE` | The hyper-connections' mixing and norm run inside the GPU exchange (all-reduce) before them, and the split beside it, instead of in launches of their own. Rounds of 1-6 rows; needs `MAYA_DS4_HC_FUSE=2` and `MAYA_DS4_TP4_POST=1`. The same bits. 3.5% less time a round with one conversation, 2.2% with two. | `0` | `1` |
+| `MAYA_DS4_ROUTE_SIDE` | Choosing the experts and computing the shared expert run side by side in three launches, not one after the other, and the first GPU sends its picks to the CPU in one write. Rounds of 1-6 rows; needs `MAYA_DS4_HC_FUSE=2`, an odd `MAYA_DS4_DECODE_TRIM` and `MAYA_DS4_ROUTE_RANK=1`. The same bits. 2.4% less time a round with one conversation, 1.6% with two. | `0` | `1` |
+| `DS4_SKIP_CTL` | Tests: a file whose first four bytes switch parts of prompt reading from run to run (waiting for the routing, copy order, `DS4_DOWN_ZC`, `DS4_DOWN_2D`), to compare them inside one process. | unset | unset |
 
 ## Added 9-14 December 2026
 
@@ -15,14 +37,6 @@ process. Each kernel gives the same bits as the one it replaces. Gains are what 
 | `MAYA_DS4_INDEX_FAST` | Faster key decoding for the above, 6 rows or fewer. | 23 | `1` |
 | `DS4_DOWN_ZC` | Prompt reading: streamed down-projection columns gathered by the GPU out of pinned RAM, this many blocks. | - | `16` |
 | `DS4_CHUNK_MIN` | Prompt reading (upstream setting): the fewest new tokens that take the chunked path; fewer go through windows of 16. Default 512. Follow-ups of 200-450 tokens read 34-46% faster at 96; see [SETTINGS.md](../docs/SETTINGS.md). | - | `96` |
-| `DS4_DOWN_2D` | Prompt reading: those columns by the copy engine. Prompts 5-6% faster. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
-| `MAYA_DS4_WIDE_ROUNDS` | The one-conversation fast paths for rounds two conversations share. 6.3% less time a shared round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
-| `MAYA_DS4_Q8_WIDE` | Uniform Q8_0 kernels for 7-12 rows. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
-| `MAYA_DS4_SHARED_BALANCE` | Shared expert split against the routed experts' odd block. 1.4-1.5% less time a round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
-| `MAYA_DS4_READ_BREAK` | Running answers write between the layers of another prompt's piece. Longest pause 1.3-2.8 s to 0.3-0.65 s. See [SETTINGS.md](../docs/SETTINGS.md). | - | `5` |
-| `MAYA_DS4_LOOKUP_MIN` | The confidence floor for drafts copied from the context. See [SETTINGS.md](../docs/SETTINGS.md). | - | `0.7` |
-| `MAYA_DS4_HC_ONE` | Hyper-connection mix, norm and split inside the all-reduce's launch. 3.5% (one conversation) and 2.2% (two) less time a round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
-| `MAYA_DS4_ROUTE_SIDE` | Routing and shared expert side by side in three launches. 2.4% (one) and 1.6% (two) less time a round. See [SETTINGS.md](../docs/SETTINGS.md). | - | `1` |
 | `MAYA_IQ_DN_PAIR`, `MAYA_DS4_DN_TP4` | Down-projection with four rows a warp (upstream 6fff5b9e), and its TP4 form for the 768-wide member. | 15, 16 | `1`, `1` |
 | `MAYA_DS4_Q8_UNIFORM`, `MAYA_DS4_Q8_VECTOR` | Q8_0 products without per-column checks; whole 16-byte loads. | 17, 25 | `1`, `1` |
 | `MAYA_DS4_Q8_SUBWARP` | Short Q8_0 rows, two a warp. 5-27% less kernel time; +0.2% in the engine, not shown to matter alone. | 19 | `1` |
@@ -42,6 +56,33 @@ process. Each kernel gives the same bits as the one it replaces. Gains are what 
 `MAYA_DS4_RESIDENT_*`, `MAYA_DS4_AR_BLOCKS` and `MAYA_DS4_COMBINE_THREADS` are read by the engine under these names since
 14 December; before, only their `STRATA_` names were, and the server set those.
 
+## Other settings added by 14 December 2026
+
+In the source before but not described here. "Bit" is the `bundle` bit, as above; `-`: none.
+
+| Setting | What it does | Default | Bit | In use |
+|---|---|---|---|---|
+| `MAYA_DS4_AR_ONE` | The most values a GPU exchange may have to run in one step (every GPU reads all the others) instead of two; faster for a row or two. `0`: never. | `10240` (two rows) | 11 | unset |
+| `DS4_ROUTE_WARP` | With `MAYA_DS4_ROUTE_FUSE`: one warp picks each block's top experts, the same picks. Like the next row, no effect where that fused routing does not run. | `0` | 2 | `1` |
+| `DS4_PUB_FOLD` | With `MAYA_DS4_ROUTE_FUSE`: the fused routing's last block sends the picks to the CPU, with no launch of its own for it. No effect where that path does not run, as in the setup in use; `MAYA_DS4_ROUTE_SIDE` covers that case. | `0` | 3 | `1` |
+| `DS4_X_EARLY` | With `MAYA_DS4_ROUTE_FUSE`: the layer's input goes to the CPU beside the router's math, not after it. | `0` | - | unset |
+| `DS4_HC_MSN` | With `MAYA_DS4_HC_FUSE=2`: the hyper-connections' mix, split and norm in one launch, checked at load. Not together with `MAYA_DS4_HC_ONE`. | `0` | 1 | unset |
+| `DS4_KV_ONE` | The attention's three steps on the window's key/value rows in one launch. No gain measured. | `0` | 4 | unset |
+| `DS4_FIN_FOLD` | The query's (with `DS4_KV_ONE=1`) and the attention output's final rotation done inside the neighbouring launches. No gain measured. | `0` | 5 | unset |
+| `MAYA_IQ_Q6_ROWS` | Q6_K matrix products with more rows a block, up to 8 columns. `0`: the older kernel. | on | 0 | unset (on) |
+| `MAYA_IQ_NE_EXACT` | Expert kernels built for exactly 2, 3 and 6 tokens an expert, beside 1, 4, 8 and 16. `0`: only those four. | on | 12 | unset (on) |
+| `MAYA_DS4_HOST_PAR` | One conversation's round: each GPU's launches for the drafter come from that GPU's own CPU thread, not all from one. `0`: one thread. | on | 7 | unset (on) |
+| `MAYA_DS4_WORKER_SPIN_US` | How long those threads stay awake after a job before they sleep, in microseconds (0-5000). Longer reacts faster and uses more CPU. | `300` | 9 | unset |
+| `MAYA_DS4_SEED_RUNS` | Two or more conversations: the drafter takes in all their new tokens in one pass on every GPU at once. `0`: one conversation after another. | on | - | unset (on) |
+| `MAYA_DS4_DRAFT_TP_MULTI` | With `MAYA_DS4_DRAFT_TP=1`: drafts for several conversations in one pass over the four GPUs too. `0`: one conversation a pass. | on | - | unset (on) |
+| `MAYA_DS4_LOOKUP_TRUST` | (From upstream v1.1.61) A long copied match that has been reliable is checked without running the drafter that round. `0`: always draft first. Per request: `strata_tune {"lookup_trust": 0 or 1}`. Changes which drafts are tried, not the model's own choices. | on | - | unset (on) |
+| `DS4_EG_Y` | Two or more conversations: the next tokens' Engram rows are read from disk while the drafts are made, not after. `0`: after. | on | - | unset (on) |
+| `DS4_EG_LATE` | Asks for a round's Engram rows after the GPU threads start, not before. No gain measured (+0.2%). | `0` | 13 | unset |
+| `MAYA_DS4_SLOT_SYNC` | With `MAYA_DS4_SLOT_KEEP=1` and one conversation at a time (no effect with `--parallel 2`): saved conversations are also written to disk after each request, and the current one each time it has grown by this many tokens, so a crash or reset loses at most that much. | `0` (off) | - | `8192` |
+| `MAYA_BG_TOOLS` | Server: names of tools, separated by commas. A request offering one of them is a background request: beside a chat its prompt is read after the chat's, and it writes only in some rounds. | unset (none) | - | unset |
+| `MAYA_BG_EVERY` | Server: a background request writes in one of this many rounds (1-64). Per request: `strata_tune {"bg": n}`. | `2` | - | unset |
+| `MAYA_DS4_NVTX` | Profiling: names the CPU phases of a round (check, pick, roll back, draft) in an Nsight trace. | `0` | - | unset |
+
 ## Added 16 December 2026: the Unbound runtime adapter
 
 Off unless given; see the README's Unbound section and `tools/unbound/README.md`. "In use" is production on 16 December.
@@ -55,7 +96,6 @@ Off unless given; see the README's Unbound section and `tools/unbound/README.md`
 
 The flat-row guard is the one setting on by default; the rest are test switches. The README's "Stray tokens in
 code" section explains them. "In use" is the live engine on 15 December, which also runs `--dspark-conf 0.7`.
-These names are not in `FLAG-OCCURRENCES.md` or the package's patch yet.
 
 | Setting | Meaning | Default | In use |
 |---|---|---|---|
@@ -85,9 +125,9 @@ These names are not in `FLAG-OCCURRENCES.md` or the package's patch yet.
 | `DS4_PIPE_P2P` | Experimental direct pipeline peer copies; default off. | unset |
 | `STRATA_DS4_AR_BLOCKS` | Reduce-scatter block count, bounded to existing flag layout; default original maximum 64. `MAYA_DS4_AR_BLOCKS` also present via aliasing. | `8` under both spellings |
 | `STRATA_DS4_COMBINE_THREADS` | GGUF combine block size, rounded to warp multiples and capped at 256; invalid/small/unset falls back to 128. | unset: 128 |
-| `STRATA_DS4_RESIDENT_BIAS`, `...BIAS_TOP` | Penalize nonresident expert selection, with separately configurable first pick. Defaults 0; first-pick default follows bias. | bias `0`; top unset |
-| `STRATA_DS4_RESIDENT_ABS`, `...ABS_BLOCK` | Nonresident expert selection penalty: `ABS` at one row, plus `ABS_BLOCK` per extra verified row. **Since 18 December the default is `ABS` 1, `ABS_BLOCK` 0 (flat)**; before, both defaulted to 0. `ABS=0` turns it off (bit-exact checks such as `--multi-check` need that). Can change selected experts; mixture weights use unpenalized scores. A width-scaled penalty (`ABS_BLOCK` 2) cost about 5% perplexity; see the README's routing-penalty section. | `1`, `0` (also mirrored as `MAYA_DS4_...`; `2` until 18 December) |
-| `STRATA_DS4_RESIDENT_TOPK`, `...SKIP_W` | Optional resident top-k/weight skip controls, both default 0. | both `0`, also mirrored |
+| `STRATA_DS4_RESIDENT_BIAS`, `STRATA_DS4_RESIDENT_BIAS_TOP` | Penalize nonresident expert selection, with separately configurable first pick. Defaults 0; first-pick default follows bias. | bias `0`; top unset |
+| `STRATA_DS4_RESIDENT_ABS`, `STRATA_DS4_RESIDENT_ABS_BLOCK` | Nonresident expert selection penalty: `ABS` at one row, plus `ABS_BLOCK` per extra verified row. **Since 18 December the default is `ABS` 1, `ABS_BLOCK` 0 (flat)**; before, both defaulted to 0. `ABS=0` turns it off (bit-exact checks such as `--multi-check` need that). Can change selected experts; mixture weights use unpenalized scores. A width-scaled penalty (`ABS_BLOCK` 2) cost about 5% perplexity; see the README's routing-penalty section. | `1`, `0` (also mirrored as `MAYA_DS4_...`; `2` until 18 December) |
+| `STRATA_DS4_RESIDENT_TOPK`, `STRATA_DS4_RESIDENT_SKIP_W` | Optional resident top-k/weight skip controls, both default 0. | both `0`, also mirrored |
 | `STRATA_DS4_CACHE_SCORE` | Weight expert-cache heat by router weight; default off. | unset |
 | `STRATA_DS4_NO_LANE_WAIT` | Diagnostic experiment that skips a CPU lane wait; default off. | unset |
 | `STRATA_DS4_PROF` | Bounded plain-step CUDA profiler range `<start>[,<len>]`; default off. Not total speculative decode. | unset |
@@ -98,6 +138,6 @@ These names are not in `FLAG-OCCURRENCES.md` or the package's patch yet.
 Upstream settings in use include `MAYA_DS4_HC_FUSE=2`, `MAYA_DS4_ROUTE_FUSE=2`, `MAYA_DS4_DECODE_TRIM=15`, `DS4_IQ_RP=4`,
 `DS4_IQ_AHEAD=1`, `DS4_TP_GGUF_UNEVEN=1` and `DS4_DRAFT_COST=1`.
 
-The engine in use (`9d1c09d1...`, built 2026-12-18, source `007a9c1f`) runs TP4 with two serving slots of 524,288 tokens, a
+The engine in use (`63da8804...`, built 2026-12-20, source `eba18411`) runs TP4 with two serving slots of 524,288 tokens, a
 UD-IQ2_XXS pack with the D1 drafter, prefill chunk 2048, DSpark at confidence 0.7, vision on, and four V100S at 150 W.
 These are choices for one machine, not defaults.
