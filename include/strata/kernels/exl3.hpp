@@ -142,6 +142,7 @@ struct MoeArgs {
     int k = 8, n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;   // 0: no clamp
     UnbRouted unb;        // (ds4 GGUF: the Unbound adapter's routed picks; unb.ridx null: none)
+    bool x_ready = false;   // (DS4_ROUTE_SIDE) the low-bit gate / up's rounding of x is done (gguf::act_q8k_room)
 };
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
@@ -179,6 +180,7 @@ struct WinArgs {
     const unsigned* wait_ptr = nullptr;
     unsigned wait_val = 0;
     UnbRouted unb;        // (ds4 GGUF: the Unbound adapter's routed picks; unb.ridx null: none)
+    bool x_ready = false;   // (DS4_ROUTE_SIDE) the low-bit gate / up's rounding of x is done (gguf::act_q8k_room)
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does

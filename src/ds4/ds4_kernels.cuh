@@ -485,6 +485,8 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
                    const unsigned* host_done = nullptr);
+/// (DS4_ROUTE_SIDE) the resident penalty route_publish gives each of T rows on its ranked path; false: not that path
+bool route_rank_bias(int T, float& rs_b);
 /// (DS4_GPU_MISS) after the routing: the window's picks whose experts are in pinned RAM, pulled by the GPU into scratch
 /// slots (a member's own rows / columns of each matrix) and put into the plan.  See miss_fetch_kernel.
 struct MissFetch {

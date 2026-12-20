@@ -4944,6 +4944,18 @@ ResidentSkip resident_skip() {
 }
 }  // namespace
 
+// the one penalty of route_publish's ranked path for T rows; false: the routing takes another path
+bool route_rank_bias(int T, float& rs_b) {
+    static const bool use_rank = [] {
+        const char* v = std::getenv("MAYA_DS4_ROUTE_RANK");
+        return v && std::atoi(v) == 1;
+    }();
+    const ResidentSkip rs = resident_skip();
+    float b = rs.b, bt = rs.btop;
+    if (rs.abs > 0.0f) b = bt = rs.abs * (1.0f + rs.abs_block * (float) (T > 1 ? T - 1 : 0));
+    rs_b = b;
+    return use_rank && b == bt && rs.w <= 0.0f && rs.k <= 0;
+}
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,

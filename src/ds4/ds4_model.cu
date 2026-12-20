@@ -30,6 +30,7 @@
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
+#include "ds4_side.cuh"
 #include "ds4_lane_parity.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_lt.hpp"
@@ -654,6 +655,7 @@ struct Dev {
     // lagged pre): their stream, the stream's go (st -> st2) and its done (st2 -> st)
     cudaStream_t st2 = nullptr;
     cudaEvent_t hc_go = nullptr, hc_done = nullptr;
+    Req* dreq = nullptr;   // (DS4_ROUTE_SIDE: the lead's picks before they go to the mailbox)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: route_pair's arrival count, zero between launches)
     // (DS4_FIN_FOLD) q's rotation left to attn_core's kv_rows launch: its Finish and vector count
     bool q_fin_on = false;
@@ -1644,6 +1646,9 @@ struct Model::Impl {
     // trunk also runs the mix and the norm that follow it - the FFN's after the attention's, the next layer's attention's
     // after the MoE's - and the split of the mixes before it, left till then (HcOne)
     bool hc_one_on = false;
+    // DS4_ROUTE_SIDE=1: a decode window's routing and shared expert side by side, in three launches (ds4_side.cuh); a case
+    // it does not cover takes the old launches
+    bool route_side = false;
     bool x_early = false;    // DS4_X_EARLY=1: x into the request beside the router's dots
     bool kv_one = false;     // DS4_KV_ONE=1: attn_core's ring_to_ext, KV finish and ext_to_ring in one launch (kv_rows)
     bool fin_fold = false;   // DS4_FIN_FOLD=1: q's and the attention output's rotations in their neighbours' launches
@@ -4268,6 +4273,20 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a decode window's all-reduces each run the HC mix and norm after them and the split "
                                      "before them too, up to %d rows (DS4_HC_ONE)\n", kHcOneRows);
         }
+        if (const char* v = ds4_env("DS4_ROUTE_SIDE")) {   // (MAYA_DS4_ROUTE_SIDE)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_ROUTE_SIDE=") + v + ": 1 or 0";
+                return false;
+            }
+            route_side = v[0] == '1';
+            if (route_side && (!hc_fuse_win || (decode_trim & 1) == 0)) {
+                err = "DS4_ROUTE_SIDE=1 needs DS4_HC_FUSE=2 and DS4_DECODE_TRIM 1";
+                return false;
+            }
+            if (route_side)
+                std::fprintf(stderr, "ds4: a decode window's routing and shared expert side by side, up to %d rows "
+                                     "(DS4_ROUTE_SIDE)\n", kSideRows);
+        }
         if (const char* v = ds4_env("DS4_X_EARLY")) {
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_X_EARLY=") + v + ": 1 or 0";
@@ -4997,6 +5016,10 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
+            if (route_side) {
+                if (!dalloc(d, d.dreq, 1, err)) return false;
+                CK(cudaMemset(d.dreq, 0, sizeof(Req)));
+            }
             if (hc_one_on) {
                 if (!dalloc(d, d.one_flag, kHcOneFlags, err) || !dalloc(d, d.one_red, kHcOneRows * 32, err) ||
                     !dalloc(d, d.mix2, W * 32, err))
@@ -24036,7 +24059,38 @@ struct Model::Impl {
                 rp.T = T;
                 rp.pub_cnt = d.pub_cnt;   // (route_pair uses it only with DS4_PUB_FOLD=1)
             }
-            if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
+            // (DS4_ROUTE_SIDE: the routing with the missed experts' fetch, and the shared expert, side by side)
+            const bool missing = miss_on && sq != 0 && !L0.miss_host.empty();
+            bool side_did = false, side_sh = false, side_x = false;
+            if (route_side && fuse && ffn_q8 != nullptr && nm == 4 && !l.mtp && T <= kSideRows && nx1 == nullptr &&
+                wp.vl == 0 && !(lead && ahead_mode >= 1 && ahead_layer(L0, 1) != nullptr) &&
+                !(lead && ahead_mode >= 2 && ahead_layer(L0, 2) != nullptr)) {
+                SideArgs a;
+                a.T = T, a.dim = D, a.n = l.n_exp, a.k = l.k_exp, a.x = d.x;
+                a.gate = l.gate_w.h, a.logits = d.glog, a.bias = l.gate_bias, a.route_scale = g.route_scale;
+                a.vram = l.vram_tab, a.idx = d.ridx, a.w = d.rw, a.plan = d.plan_ptr;
+                a.req = lead ? reqs + slot : nullptr, a.dreq = d.dreq, a.resp = lead && self_answer && lane_done != nullptr ? resps + slot : nullptr;
+                a.cpu_any = d.cpu_any, a.host_done = lane_done, a.seq = sq;
+                if (missing) a.miss = miss_args(L0, l, d, T), a.miss_blocks = miss_blocks;
+                const auto q8m = [](const x3::Mat& m) { return m.fmt == gg::kFmtQ8_0 && (m.ld == 0 || m.ld == (size_t) m.k / 32 * 34); };
+                if (!l.ub.shared && d.shq8 != nullptr && q8m(l.s1) && q8m(l.s2) && q8m(l.s3) && l.s1.k == D && l.s3.k == D &&
+                    l.s1.n == l.shn && l.s3.n == l.shn && l.s2.k == l.shn && l.s2.n == D) {
+                    a.ff = l.shn, a.w_gate = l.s1.raw, a.w_up = l.s3.raw, a.w_down = l.s2.raw, a.xq = ffn_q8->q, a.xd = ffn_q8->d;
+                    a.sg = d.sg, a.su = d.su, a.sh = d.sh, a.shq = d.shq8, a.shd = d.shd8, a.out = d.sh_out, a.lim = g.lim;
+                }
+                const x3::ExpertLayout& ly = nm > 1 ? l.hlay : l.lay;
+                side_x = ly.fmt == gg::kFmtMXFP4 && gg::act_q8k_room(ly, s, &a.q8k, &a.q8kd);
+                if (route_rank_bias(T, a.rs_b) && side_covers(a)) {
+                    if (!side_run(a, s)) {
+                        err = "the routing beside the shared expert: a launch did not go in";
+                        return false;
+                    }
+                    side_did = true, side_sh = a.ff > 0;
+                }
+            }
+            if (!side_did) side_x = false;
+            if (side_did) {   // (above)
+            } else if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
                 // (DS4_X_EARLY: x into the request by the GEMV launch's extra blocks; not MAYA_MIXED_HELPER's lead)
                 const bool xe = x_early && wp.nrow == 0;
                 bool xc = false;
@@ -24068,16 +24122,16 @@ struct Model::Impl {
                               lane_done);
             }
             // (DS4_GPU_MISS: the plan's holes filled from pinned RAM, before anything reads it)
-            if (miss_on && sq != 0 && !L0.miss_host.empty() && !miss_fetch(miss_args(L0, l, d, T), miss_blocks, s)) {
+            if (missing && !side_did && !miss_fetch(miss_args(L0, l, d, T), miss_blocks, s)) {
                 err = "the missed experts' fetch did not go in";
                 return false;
             }
             const bool no_lane = miss_on && sq != 0 && wp.no_lane[l.il];
-            {
+            if (!side_sh) {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, l.shn), job(l.s3, d.x, d.su, T, D, l.shn)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
+                if (!shared_down(d, l, T, l.shn, err)) return false;
             }
-            if (!shared_down(d, l, T, l.shn, err)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
@@ -24105,6 +24159,7 @@ struct Model::Impl {
                 ma.n_embd = D;
                 ma.n_ff = FF;
                 ma.limit = g.lim;
+                ma.x_ready = side_x;
                 if (l.ub.routed) {   // (the Unbound adapter's edited experts: gg::moe_down's)
                     ma.unb = l.ub.rt;
                     ma.unb.ridx = d.ridx;
@@ -24202,6 +24257,7 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
+                wa.x_ready = side_x;
                 if (l.ub.routed) {   // (the Unbound adapter's edited experts: gg::win_experts')
                     wa.unb = l.ub.rt;
                     wa.unb.ridx = d.ridx;
