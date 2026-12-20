@@ -4273,20 +4273,6 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a decode window's all-reduces each run the HC mix and norm after them and the split "
                                      "before them too, up to %d rows (DS4_HC_ONE)\n", kHcOneRows);
         }
-        if (const char* v = ds4_env("DS4_ROUTE_SIDE")) {   // (MAYA_DS4_ROUTE_SIDE)
-            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
-                err = std::string("DS4_ROUTE_SIDE=") + v + ": 1 or 0";
-                return false;
-            }
-            route_side = v[0] == '1';
-            if (route_side && (!hc_fuse_win || (decode_trim & 1) == 0)) {
-                err = "DS4_ROUTE_SIDE=1 needs DS4_HC_FUSE=2 and DS4_DECODE_TRIM 1";
-                return false;
-            }
-            if (route_side)
-                std::fprintf(stderr, "ds4: a decode window's routing and shared expert side by side, up to %d rows "
-                                     "(DS4_ROUTE_SIDE)\n", kSideRows);
-        }
         if (const char* v = ds4_env("DS4_X_EARLY")) {
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_X_EARLY=") + v + ": 1 or 0";
@@ -4375,6 +4361,20 @@ struct Model::Impl {
                              decode_trim & 2 ? " q's norm rounds wq_b's int8 input;" : "",
                              decode_trim & 4 ? " the snapshot / latent copies one kernel each;" : "",
                              decode_trim & 8 ? " the drafter's hand-offs by xfer;" : "");
+        }
+        if (const char* v = ds4_env("DS4_ROUTE_SIDE")) {   // (MAYA_DS4_ROUTE_SIDE)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_ROUTE_SIDE=") + v + ": 1 or 0";
+                return false;
+            }
+            route_side = v[0] == '1';
+            if (route_side && (!hc_fuse_win || (decode_trim & 1) == 0)) {
+                err = "DS4_ROUTE_SIDE=1 needs DS4_HC_FUSE=2 and DS4_DECODE_TRIM 1";
+                return false;
+            }
+            if (route_side)
+                std::fprintf(stderr, "ds4: a decode window's routing and shared expert side by side, up to %d rows "
+                                     "(DS4_ROUTE_SIDE)\n", kSideRows);
         }
         if (const char* v = ds4_env("DS4_PIPE_P2P")) {
             pipe_p2p = std::strcmp(v, "1") == 0;
