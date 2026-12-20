@@ -75,6 +75,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     if (lookup_k <= 0) return p;
     const double base = mtp_tokens(p.t) / cost_ms(p.t);
     const double q = lookup_rate(match);
+    if (q < lookup_floor_) return p;
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
     for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
@@ -116,6 +117,13 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
     }
+}
+
+void DraftPolicy::observe_proposal(int match, int held, bool missed) {
+    if (held <= 0 && !missed) return;
+    const int b = bucket(match);
+    ok_[b] = kDecay * ok_[b] + std::max(held, 0);
+    bad_[b] = kDecay * bad_[b] + (missed ? 1.0 : 0.0);
 }
 
 bool DraftPolicy::trust(int t_mtp, int lookup_k, int match) const {

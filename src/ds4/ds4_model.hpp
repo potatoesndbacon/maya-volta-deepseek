@@ -299,6 +299,11 @@ public:
     /// Stop does, but keeps the chunks read - feed() / feed_mark() return true having taken fed() of their tokens (the
     /// rest a later feed's; feed_mark's checkpoint then not kept).  Not on a run that goes layer by layer.
     void set_yield(std::function<bool()> f);
+    /// DS4_READ_BREAK: a run of one or two chunks pauses after every `layers` layers (every GPU at the same one, its work done)
+    /// and calls f on the caller's thread, which may run rounds of the other conversations (step / verify / draft, the
+    /// multi ones too; no prompt) and leaves any conversation bound; the chunk then goes on.  The expert cache moves
+    /// nothing meanwhile.  Not on a layer split, nor where the prompt path borrows expert slots.  layers 0: no pauses.
+    void set_read_break(int layers, std::function<void()> f);
     int fed() const;   // the tokens the last feed() / feed_mark() took (all of them unless a yield)
     /// A request starts (before its prompt): DISK_SKIP_AUTO may switch back on here, never mid-answer.
     void begin_request();

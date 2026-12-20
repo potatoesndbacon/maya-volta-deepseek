@@ -83,6 +83,10 @@ struct PreQ8 {
     int rows = 1;   // (DS4_HC_FUSE=2: a window's rows of x, k apart; their int8 rows k apart, scales k / 32 apart)
 };
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre);
+/// (DS4_ROUTE_SIDE) where moe_gate_up / win_experts on stream s round x for a layer's low-bit gate / up (rows n_embd
+/// apart, scales n_embd / 32): written there by the caller, x_ready leaves that launch out.  false: not such a layer
+bool act_q8k_room(const x3::ExpertLayout& lay, cudaStream_t s, int8_t** q, float** d);
+extern int q8_wide_test;   // (tests: DS4_Q8_WIDE for the calls after it; -1: as set)
 /// The int8 rounding mv gives a kFmtQ8_0 job's one F32 input of k values (DS4_Q8_BATCH: its batched launch's, else the
 /// per-job one's) - what the HC fuse check compares hc_split_pre_norm's against.
 void q8_round(const float* x, int k, int8_t* q, float* d, cudaStream_t s);

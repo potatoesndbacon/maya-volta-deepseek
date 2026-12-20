@@ -6,6 +6,8 @@
 // What differs from query to query (its window, how much of the compressed KV it sees, how many rows it selects) is
 // known on the host and passed by value.
 #pragma once
+#include <cstdlib>
+#include <atomic>
 
 #include <cstddef>
 #include <cstdint>
@@ -268,6 +270,17 @@ struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
 };
+// DS4_WIDE_ROUNDS=1 (off by default): the decode paths tuned for one conversation's window (6 rows at most) also take the
+// rounds two conversations share (up to kWideRows rows in an exchange, kWin elsewhere): the TP4 exchange with its residual
+// step, the ranked routing, the experts' grouping, the linear attention.  The same arithmetic in the same order.
+// (a test switches it between rounds, never inside one: the group's members must take the same exchange)
+constexpr int kWideRows = 12;
+inline std::atomic<bool> wide_on{[] {
+    const char* v = std::getenv("MAYA_DS4_WIDE_ROUNDS");
+    if (v == nullptr) v = std::getenv("DS4_WIDE_ROUNDS");
+    return v != nullptr && std::atoi(v) == 1;
+}()};
+inline bool wide_rounds() { return wide_on.load(std::memory_order_relaxed); }
 constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V100, Sun)
 // heads_per_block kAttnWmma (a prompt chunk's queries): on RDNA 3/4 (gfx11/gfx12), 16 heads a block on matrix cores - the
 // products in BF16 (the query and the probabilities as a high and a low part: within rounding of the FP32 kernels,
@@ -472,6 +485,8 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
                    const unsigned* host_done = nullptr);
+/// (DS4_ROUTE_SIDE) the resident penalty route_publish gives each of T rows on its ranked path; false: not that path
+bool route_rank_bias(int T, float& rs_b);
 /// (DS4_GPU_MISS) after the routing: the window's picks whose experts are in pinned RAM, pulled by the GPU into scratch
 /// slots (a member's own rows / columns of each matrix) and put into the plan.  See miss_fetch_kernel.
 struct MissFetch {
@@ -626,10 +641,30 @@ struct HcPost {
     int dim = 0, hc = 0;
     float* out = nullptr;
 };
+/// (DS4_HC_ONE) what allreduce's fused hc_post launch (four members, 1..kHcOneRows rows) also runs:
+///   split set  an earlier mix's hc_split, beside the exchange: its post / comb are hp's, so nothing read them before -
+///              run here it costs no time of its own.  Its mixes must not be next's
+///   fn set     the next hc_mix on hp->out (into next.mixes) and next's norm on it (hc_split_pre_norm's: next.x, q, qd;
+///              next.mix may be what split writes); next's own split is the caller's, for the next such launch
+/// The same bits as the separate launches.  flag: kHcOneFlags counters on the device, 0 at first; seq: above every
+/// earlier launch's with these flags; red: kHcOneRows * 32 floats on the device.
+constexpr int kHcOneRows = 6, kHcOneFlags = 32 * (1 + kHcOneRows + 1);
+struct HcOne {
+    const HcFuse* split = nullptr;
+    const float* fn = nullptr;
+    float mix_eps = 0.0f;
+    HcFuse next;
+    unsigned* flag = nullptr;
+    float* red = nullptr;
+    unsigned seq = 0;
+    bool done = false;   // out: the launch took it (else none of it ran)
+};
+/// split's hc_split alone, T rows (an allreduce that did not take it)
+void hc_split_late(const HcFuse& split, int T, cudaStream_t s);
 /// A group of two with pflags (DS4_AR2): ar2_kernel, the put and the sums in one pipelined launch
 /// Returns true only when the reduction also wrote hp->out, leaving x as scratch.
 bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
-               const HcPost* hp = nullptr);
+               const HcPost* hp = nullptr, HcOne* one = nullptr);
 #if defined(STRATA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;
 // Optional diagnostic written only by the first block to set the timeout bit.

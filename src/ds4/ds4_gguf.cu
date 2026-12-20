@@ -651,7 +651,7 @@ __global__ void __launch_bounds__(32 * kSubWarps) q8_sub_kernel(const BfJobs J) 
     pdl_wait();
     pdl_trigger();
     constexpr int NB = K / 32, U = NB * kQ8Bytes / 16;   // (blocks a row, its uint4s)
-    static_assert(NB >= 16 && NB <= 48 && NB % 8 == 0, "two rows a warp: 16 to 48 blocks, whole uint4s");
+    static_assert(NB >= 8 && NB <= 48 && NB % 8 == 0, "two rows a warp: 8 to 48 blocks, whole uint4s");
     __shared__ __align__(16) uint4 stage[kSubWarps][2 * U];
     const BfJob& b = J.j[blockIdx.y];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, sub = lane & 15, half = lane >> 4;
@@ -669,7 +669,7 @@ __global__ void __launch_bounds__(32 * kSubWarps) q8_sub_kernel(const BfJobs J) 
 #pragma unroll
     for (int c = 0; c < NC; ++c) lo[c] = hi[c] = 0.0f;
     const uint32_t* st = (const uint32_t*) own;
-    q8_sub_block<NC, K>(b, st, sub, lo);
+    if (sub < NB) q8_sub_block<NC, K>(b, st, sub, lo);
     if (sub + 16 < NB) q8_sub_block<NC, K>(b, st, sub + 16, hi);
     if (sub + 32 < NB) q8_sub_block<NC, K>(b, st, sub + 32, lo);
 #pragma unroll
@@ -1862,6 +1862,7 @@ int type_block(int type) { return type == kTypeMXFP4 ? kMxBlock : iq::mv_support
 bool expert_type_ok(int type) { return type == kTypeMXFP4 || iq::supported(type); }
 const char* type_name(int type) { return type == kTypeMXFP4 ? "MXFP4" : iq::name(type); }
 
+int q8_wide_test = -1;   // (tests: DS4_Q8_WIDE's value for the calls after it; -1: the setting's)
 namespace {
 size_t row_stride(const x3::Mat& m) {   // values (BF16) or bytes (MXFP4, Q8_0, a low-bit type) a row
     if (m.ld > 0) return (size_t) m.ld;
@@ -1953,11 +1954,67 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
 }
 // Staged Q8_0 on SM70: when the whole batch has one width the kernel needs no per-column
 // bounds checks. Keep the bucketed path for mixed widths and shapes that lost in the V100 tests.
+static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream_t stream);
+// DS4_Q8_WIDE=1 (MAYA_DS4_Q8_WIDE, opt-in; 0: off): two conversations' windows of 7 .. 12 columns, all the jobs' one width, on
+// the uniform kernels too, where q8_mv_kernel<8 or 16> tests every column of every block. A V100S: 5-40% less time a
+// launch.  The same arithmetic: the same bits
+static int q8_wide_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("MAYA_DS4_Q8_WIDE");
+        if (v == nullptr) v = std::getenv("DS4_Q8_WIDE");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    return q8_wide_test >= 0 ? q8_wide_test : m;
+}
+#if !defined(STRATA_USE_HIP)
+template <int N>
+static bool q8_wide_one(const BfJobs& jobs, int nj, int max_n, int k, bool sub, bool aligned, cudaStream_t s) {
+    const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj),
+        g2((unsigned) ((max_n + 2 * kSubWarps - 1) / (2 * kSubWarps)), (unsigned) nj);
+    if (sub) {
+        if (k == 256) pdl_launch(q8_sub_kernel<N, 256>, g2, 32 * kSubWarps, 0, s, jobs);
+        else if (k == 512) pdl_launch(q8_sub_kernel<N, 512>, g2, 32 * kSubWarps, 0, s, jobs);
+        else if (k == 768) pdl_launch(q8_sub_kernel<N, 768>, g2, 32 * kSubWarps, 0, s, jobs);
+        else pdl_launch(q8_sub_kernel<N, 1280>, g2, 32 * kSubWarps, 0, s, jobs);
+    } else if (aligned && k == 5120)
+        pdl_launch(q8_mv_kernel<N, true, true, true, 5120>, grid, kThreads, 0, s, jobs);
+    else
+        pdl_launch(q8_mv_kernel<N, true, true>, grid, kThreads, 0, s, jobs);
+    return true;
+}
+static bool q8_wide(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream_t s) {
+    if (q8_wide_mode() <= 0 || nc < 7 || nc > 12 || nj <= 0) return false;
+    const int k = jobs.j[0].k;
+    bool same_k = true, al = true;
+    for (int i = 0; i < nj; ++i) {
+        const auto& j = jobs.j[i];
+        if (j.ncol != nc) return false;
+        same_k = same_k && j.k == k;
+        al = al && (j.ld & 15) == 0 && ((uintptr_t) j.w & 15u) == 0;
+    }
+    // (4096 wide at 7 and 8 columns: the bucketed kernel is the faster one)
+    if (nc <= 8)
+        for (int i = 0; i < nj; ++i)
+            if (jobs.j[i].k == 4096) return false;
+    const bool sub = same_k && al && (k == 256 || k == 512 || k == 768 || k == 1280), v5 = same_k && al;
+    switch (nc) {
+        case 7: return q8_wide_one<7>(jobs, nj, max_n, k, sub, v5, s);
+        case 8: return q8_wide_one<8>(jobs, nj, max_n, k, sub, v5, s);
+        case 9: return q8_wide_one<9>(jobs, nj, max_n, k, sub, v5, s);
+        case 10: return q8_wide_one<10>(jobs, nj, max_n, k, sub, v5, s);
+        case 11: return q8_wide_one<11>(jobs, nj, max_n, k, sub, v5, s);
+        default: return q8_wide_one<12>(jobs, nj, max_n, k, sub, v5, s);
+    }
+}
+#endif
 static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream_t stream) {
     static const bool on = [] {
         const char* v = std::getenv("MAYA_DS4_Q8_UNIFORM");
         return v && std::atoi(v) == 1;
     }();
+    #if !defined(STRATA_USE_HIP)
+    if (on && (iq::bundle_mask & 131072u) && nc > 6) return q8_wide(jobs, nj, max_n, nc, stream);
+#endif
     if (!on || !(iq::bundle_mask & 131072u) || nc > 6 || nj <= 0) return false;
     static const bool vec = [] {
         const char* v = std::getenv("MAYA_DS4_Q8_VECTOR");
@@ -1974,7 +2031,7 @@ static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream
     constexpr bool sub_env = false;
 #endif
     const int k = jobs.j[0].k;
-    bool sub = sub_env && (iq::bundle_mask & 524288u) && (k == 512 || k == 768 || (k == 1280 && nc >= 2));
+    bool sub = sub_env && (iq::bundle_mask & 524288u) && ((k == 256 && q8_wide_mode() > 0) || k == 512 || k == 768 || (k == 1280 && nc >= 2));
     bool aligned = vec && (iq::bundle_mask & (1u << 25)) && (k == 1280 || k == 5120);
     for (int i = 0; i < nj; ++i) {
         const auto& job = jobs.j[i];
@@ -1986,7 +2043,7 @@ static bool q8_uniform(const BfJobs& jobs, int nj, int max_n, int nc, cudaStream
         const dim3 g2((unsigned) ((max_n + 2 * kSubWarps - 1) / (2 * kSubWarps)), (unsigned) nj);
         switch (nc) {
 #define Q8_SUB(N, K) pdl_launch(q8_sub_kernel<N, K>, g2, 32 * kSubWarps, 0, stream, jobs)
-#define Q8_SUB_N(N) case N: if (k == 512) { Q8_SUB(N, 512); } else if (k == 768) { Q8_SUB(N, 768); } else { Q8_SUB(N, 1280); } return true
+#define Q8_SUB_N(N) case N: if (k == 256) { Q8_SUB(N, 256); } else if (k == 512) { Q8_SUB(N, 512); } else if (k == 768) { Q8_SUB(N, 768); } else { Q8_SUB(N, 1280); } return true
             Q8_SUB_N(1);
             Q8_SUB_N(2);
             Q8_SUB_N(3);
@@ -2206,6 +2263,14 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
     check("act_q8k");
 }
 
+bool act_q8k_room(const x3::ExpertLayout& lay, cudaStream_t s, int8_t** q, float** d) {
+    if (mx_role(lay, true) || !iq_q8k()) return false;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return false;
+    *q = sc->xq;
+    *d = sc->xd;
+    return true;
+}
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     if (!mx_geometry("moe_gate_up", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
@@ -2217,7 +2282,7 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
         ia.h = h;
         ia.xq = sc->xq;
         ia.xd = sc->xd;
-        iq_act_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
+        if (!a.x_ready) iq_act_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
         iq::gate_up(ia, a.k, 1, s);
         check("moe_gate_up");
         return;
@@ -2482,7 +2547,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    if (mx_gu || !a.x_ready)   // (DS4_ROUTE_SIDE: rounded beside the routing)
+        (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)

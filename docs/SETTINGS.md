@@ -1288,6 +1288,8 @@ same. Not on a wave64 build (gfx908).
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_HC_FUSE` | off (0) | `1`: a decoded token's HC split and norm in one launch, the attention input rounded to int8 there; `2`: a verify window's rows too, and the FFN input rounded for the shared expert (the same bits, checked at load) |
+| `MAYA_DS4_HC_ONE` | off (0) | `1` (needs `MAYA_DS4_HC_FUSE=2` and `MAYA_DS4_TP4_POST=1`; four V100-class cards, rounds of 1-6 rows): each all-reduce also runs the HC mix and norm after it, and the split before it beside its exchange (the same bits; tried standalone, 40 to 23 us a half layer at one row) |
+| `MAYA_DS4_ROUTE_SIDE` | off (0) | `1` (needs `MAYA_DS4_HC_FUSE=2`, `MAYA_DS4_DECODE_TRIM` 1 and `MAYA_DS4_ROUTE_RANK=1`; four cards, rounds of 1-6 rows, a BF16 router of 384 experts): the routing (dots, picks, missed-expert fetch) and the shared expert run side by side in three launches, and the first card sends its picks to the CPU in one ordered write. The same bits. Cases it does not cover take the old launches. |
 | `MAYA_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `DS4_AHEAD` 1, the default) |
 
 ## DeepSeek: the router's weights in BF16
@@ -2372,3 +2374,21 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_HIP_ALLOW_ROCM6` | unset (ROCm 6 refused) | `1`: the setup goes on with a ROCm 6.x, with a warning (untested: the build or the engine may fail); the build then takes hipBLAS 2's `HIPBLAS_V2` API and leaves out `hipblasSetWorkspace`, which hipBLAS 2 does not have |
+
+## DeepSeek: short reads in a long conversation (opt-in)
+
+A read of fewer than 512 tokens goes through windows of 16 rows. Past 128K tokens of context a window costs more a token, and the
+chunked path's fixed part costs less, so the chunked path wins much earlier. With `DS4_CHUNK_MIN_LONG=<n>`, reads of `n` tokens and
+more take the chunked path once the conversation holds 131,072 tokens; shorter conversations keep the 512.
+
+Four V100S (TP4, 150 W), 1214 UD-IQ2_XXS, one conversation of 168K tokens, follow-ups in turn with and without, in one engine:
+
+| follow-up | windows | `DS4_CHUNK_MIN_LONG=128` |
+|---|---:|---:|
+| 100-180 tokens | 6.2 ms a token | 5.4 |
+| 180-300 tokens | 6.2 ms a token | 4.2 |
+| 300-600 tokens | 5.5 ms a token | 3.3 |
+
+| Setting | Default | |
+|---|---|---|
+| `DS4_CHUNK_MIN_LONG` | `0` | the shortest read for the chunked path past 128K tokens of context; `0`: 512 everywhere |

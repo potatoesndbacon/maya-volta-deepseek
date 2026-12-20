@@ -59,6 +59,12 @@ public:
     static constexpr double kTrustQ = 0.9, kTrustN = 4.0;
 
     double lookup_rate(int match) const;   // current q for a match length
+    /// No lookup window while its match length's drafts hold less often than `q` (0: no minimum, the default).
+    void set_lookup_floor(double q) { lookup_floor_ = q; }
+    double lookup_floor() const { return lookup_floor_; }
+    /// A proposal that was not verified, against the tokens the round wrote anyway: its first `held` agreed, then one
+    /// did not (`missed`) or the round's tokens ended.  Only the rate learns - no window, no round time.
+    void observe_proposal(int match, int held, bool missed);
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens (this band's)
 
     // ---- the cost-aware window (above)
@@ -106,6 +112,7 @@ private:
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
+    double lookup_floor_ = 0.0;
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())
     std::array<std::array<double, kOddsBins>, kOddsPos> held_{}, seen_{};   // block drafts held / verified, decayed
 };

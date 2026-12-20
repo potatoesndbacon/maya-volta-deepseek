@@ -4265,6 +4265,225 @@ __global__ void __launch_bounds__(kThreads) ar4_post_kernel(float* x, float* row
         hc_post4(r, j, q0 * 4, hp);
     }
 }
+
+// (DS4_HC_ONE, ds4_kernels.cuh) ar4_post_kernel, an earlier mix's split beside its exchange, then the next hc_mix and
+// norm on the streams it wrote.  Blocks: the split's (a row each), the exchange's five, the norm's four a row
+// (hc_split_pre_norm's 1024 threads, 256 each), hc_mix_kernel's 24 (each its mix of every row).  A block waits only for
+// blocks before it.  The arithmetic and its order are the separate kernels'
+struct HcOneArgs {
+    float *x, *rows;
+    size_t stride;
+    unsigned* bflags;
+    int mi, slot, slots;
+    unsigned seq;
+    HcPost hp;
+    bool split, next;
+    HcFuse sp, nx;
+    const float* fn;
+    float* mixes;
+    float mix_eps;
+    unsigned* flag;   // [32: the streams' five][32 a row: its norm's four][32: the splits' rows]
+    float* red;
+    unsigned fseq;
+};
+__device__ __forceinline__ void flag_wait(const unsigned* f, unsigned seq) {
+    while ((int) (*(volatile const unsigned*) f - seq) < 0) {
+    }
+}
+// hc_split_pre_norm_kernel's split of row t, a warp
+__device__ __forceinline__ void hc_split_warp(const HcFuse& a, size_t t, int lane) {
+    const float* mp = a.mixes + 32 * t;
+    const float eps = a.hc_eps;
+    float* pre = a.pre + 8 * t;
+    float* pre_copy = a.pre_copy != nullptr ? a.pre_copy + 8 * t : nullptr;
+    float pv = 0.0f;
+    if (lane < 4) {
+        pv = 1.0f / (1.0f + expf(-(ld_fresh(mp + lane) * a.scale[0] + a.base[lane]))) + eps;
+        pre[lane] = pv;
+        a.post[8 * t + lane] = 2.0f / (1.0f + expf(-(ld_fresh(mp + 4 + lane) * a.scale[1] + a.base[4 + lane])));
+    }
+    if (pre_copy != nullptr && lane < 8) {
+        if (lane < 4) pre_copy[lane] = pv;
+        else ((uint32_t*) pre_copy)[lane] = ((const uint32_t*) pre)[lane];
+    }
+    const bool on = lane < 16;
+    float c = on ? ld_fresh(mp + 8 + lane) * a.scale[2] + a.base[8 + lane] : -FLT_MAX;
+    auto row_sum = [&](float v) {
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        return v + __shfl_xor_sync(0xffffffffu, v, 2);
+    };
+    auto col_sum = [&](float v) {
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        return v + __shfl_xor_sync(0xffffffffu, v, 8);
+    };
+    float m = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    c = on ? expf(c - m) : 0.0f;
+    c = c / row_sum(c) + eps;
+    c = on ? c : 0.0f;
+    c = c / (col_sum(c) + eps);
+    for (int it = 1; it < a.iters; ++it) {
+        c = c / (row_sum(c) + eps);
+        c = c / (col_sum(c) + eps);
+    }
+    if (on) a.comb[64 * t + lane] = c;
+}
+__global__ void hc_split_late_kernel(const HcFuse a) { hc_split_warp(a, blockIdx.x, threadIdx.x); }
+
+template <int Rows>
+__global__ void __launch_bounds__(kThreads) hc_one_kernel(const HcOneArgs a) {
+    constexpr int D = 5120, HD = 4 * D;
+    const int tid = threadIdx.x, lane = tid & 31, wg = tid >> 5;
+    int b = blockIdx.x;
+    unsigned* const fsplit = a.flag + 32 * (1 + kHcOneRows);
+    if (a.split) {
+        if (b < Rows) {
+            if (wg != 0) return;
+            hc_split_warp(a.sp, b, lane);
+            __threadfence();
+            __syncwarp();
+            if (lane == 0) *(volatile unsigned*) (fsplit + b) = a.fseq;
+            return;
+        }
+        b -= Rows;
+    }
+    if (b < 5) {   // ar4_post_kernel's block
+        const int q0 = b * 256 + tid;
+        constexpr int step = 1280;
+        const float4* x4 = (const float4*) a.x;
+        auto row = [&](int m) { return (uint2*) (a.rows + ((size_t) m * a.slots + a.slot) * a.stride); };
+        auto flag = [&](int m) { return a.bflags + (((size_t) m * a.slots + a.slot) * kArBlocks + b) * 8; };
+        uint2 local[Rows];
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            const int q = q0 + step * j;
+            local[j] = to_h4(sat4(x4[q]));
+            row(a.mi)[q] = local[j];
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) *(volatile unsigned*) flag(a.mi) = a.seq;
+        if (tid < 4 && tid != a.mi) wait_at_least(flag(tid), a.seq);
+        __syncthreads();
+        uint2 u[4][Rows];
+#pragma unroll
+        for (int m = 0; m < 4; ++m)
+#pragma unroll
+            for (int j = 0; j < Rows; ++j) u[m][j] = m == a.mi ? local[j] : ld_fresh(row(m) + q0 + step * j);
+        if (a.split) {
+            if (tid < Rows) flag_wait(fsplit + tid, a.fseq);
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            float4 v = from_h4(u[0][j]);
+#pragma unroll
+            for (int m = 1; m < 4; ++m) {
+                const float4 p = from_h4(u[m][j]);
+                v.x = __fadd_rn(v.x, p.x);
+                v.y = __fadd_rn(v.y, p.y);
+                v.z = __fadd_rn(v.z, p.z);
+                v.w = __fadd_rn(v.w, p.w);
+            }
+            hc_post4(from_h4(to_h4(sat4(v))), j, q0 * 4, a.hp);
+        }
+        if (a.next) {
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) *(volatile unsigned*) (a.flag + b) = a.fseq;
+        }
+        return;
+    }
+    b -= 5;
+    auto streams = [&] {   // (the five blocks' rows written)
+        if (tid < 5) flag_wait(a.flag + tid, a.fseq);
+        __syncthreads();
+    };
+    if (b < 4 * Rows) {
+        const int gq = b & 3, t = b >> 2, e0 = 256 * gq + tid;
+        const HcFuse& f = a.nx;
+        const float* h = f.h + (size_t) t * HD;
+        const float* mix = f.mix + 8 * t;
+        float w[5], hv[5][4], mv[4], r[5], ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 5; ++i) w[i] = f.w[e0 + 1024 * i];
+        streams();
+#pragma unroll
+        for (int i = 0; i < 5; ++i)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) hv[i][k] = h[k * D + e0 + 1024 * i];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) mv[k] = mix[k];
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) v += mv[k] * hv[i][k];
+            r[i] = v;
+            ss += v * v;
+        }
+        // block_sum's order over the row's 32 warps: each warp's sum, then those in one warp
+        ss = warp_sum(ss);
+        float* red = a.red + 32 * t;
+        unsigned* fn = a.flag + 32 * (1 + t);
+        if (lane == 0) red[8 * gq + wg] = ss;
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) *(volatile unsigned*) (fn + gq) = a.fseq;
+        if (tid < 4) flag_wait(fn + tid, a.fseq);
+        __syncthreads();
+        const float tot = warp_sum(ld_fresh(red + lane));
+        const float inv = rsqrtf(tot / (float) D + f.eps);
+        float* x = f.x + (size_t) t * D;
+        int8_t* q = f.q != nullptr ? f.q + (size_t) t * D : nullptr;
+        float* qd = f.qd != nullptr ? f.qd + (size_t) t * (D / 32) : nullptr;
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            const int e = e0 + 1024 * i;
+            const float v = r[i] * inv * w[i];
+            x[e] = v;
+            if (q == nullptr) continue;
+            const float am = warp_max(fabsf(v)), sc = am / 127.0f;
+            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            if (lane == 0) qd[e / 32] = sc;
+        }
+        return;
+    }
+    b -= 4 * Rows;
+    const float4* wp = (const float4*) (a.fn + (size_t) b * HD) + tid;
+    float4 wv[20];
+#pragma unroll
+    for (int i = 0; i < 20; ++i) wv[i] = wp[256 * i];
+    streams();
+    float acc[Rows], sq[Rows];
+#pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        const float4* hp = (const float4*) (a.nx.h + (size_t) t * HD) + tid;
+        float4 hv[20];
+        acc[t] = sq[t] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 20; ++i) hv[i] = hp[256 * i];
+#pragma unroll
+        for (int i = 0; i < 20; ++i) {
+            acc[t] += hv[i].x * wv[i].x + hv[i].y * wv[i].y + hv[i].z * wv[i].z + hv[i].w * wv[i].w;
+            sq[t] += hv[i].x * hv[i].x + hv[i].y * hv[i].y + hv[i].z * hv[i].z + hv[i].w * hv[i].w;
+        }
+    }
+    __shared__ float rd[Rows][2][8];
+#pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        acc[t] = warp_sum(acc[t]);
+        sq[t] = warp_sum(sq[t]);
+        if (lane == 0) {
+            rd[t][0][wg] = acc[t];
+            rd[t][1][wg] = sq[t];
+        }
+    }
+    __syncthreads();
+    if (wg >= Rows) return;   // (warp t ends row t: block_sum's second step)
+    const float va = warp_sum(lane < 8 ? rd[wg][0][lane] : 0.0f), vs = warp_sum(lane < 8 ? rd[wg][1][lane] : 0.0f);
+    if (lane == 0) a.mixes[wg * 32 + b] = va * rsqrtf(vs / (float) HD + a.mix_eps);
+}
 #endif
 
 // allreduce_dma's pieces: this member's partial as FP16 (ar_rs16's rounding), its slice's sum from the members' FP16
@@ -4725,6 +4944,18 @@ ResidentSkip resident_skip() {
 }
 }  // namespace
 
+// the one penalty of route_publish's ranked path for T rows; false: the routing takes another path
+bool route_rank_bias(int T, float& rs_b) {
+    static const bool use_rank = [] {
+        const char* v = std::getenv("MAYA_DS4_ROUTE_RANK");
+        return v && std::atoi(v) == 1;
+    }();
+    const ResidentSkip rs = resident_skip();
+    float b = rs.b, bt = rs.btop;
+    if (rs.abs > 0.0f) b = bt = rs.abs * (1.0f + rs.abs_block * (float) (T > 1 ? T - 1 : 0));
+    rs_b = b;
+    return use_rank && b == bt && rs.w <= 0.0f && rs.k <= 0;
+}
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
@@ -4747,7 +4978,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     // The fast path computes one fixed ordering. Rank-dependent penalties and
     // weight-dependent pruning must retain the original sequential selection.
     if (use_rank && (gguf::iq::bundle_mask & (1u << 28)) && n == 384 && k == 6 &&
-        T > 0 && T <= 6 && vram && rb == rbt && rs.w <= 0.0f && rs.k <= 0)
+        T > 0 && T <= (wide_rounds() ? kWin : 6) && vram && rb == rbt && rs.w <= 0.0f && rs.k <= 0)
         kernel = route_publish_kernel<true>;
 #endif
     pdl_launch(kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
@@ -5730,6 +5961,20 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
     pdl_launch(unpack_sel_rows_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, c, sel, sel_stride, a, scr->cap,
                scr->rows);
 #if !defined(STRATA_USE_HIP)
+    static const bool linear = [] {
+        const char* v = std::getenv("MAYA_DS4_ATTN_LINEAR");
+        return v && std::atoi(v) == 1;
+    }();
+    if (linear && wide_rounds() && (gguf::iq::bundle_mask & (1u << 29)) && heads == 16) {   // (as in sparse_attn)
+        bool fits = (((uintptr_t) win | (uintptr_t) scr->rows) & 15u) == 0;
+        for (int t = 0; t < T; ++t)
+            fits &= a.win0[t] >= 0 && a.nwin[t] == 128 && a.nsel[t] >= 0 && a.nsel[t] <= 512 && a.nsel[t] <= sel_stride &&
+                    a.nsel[t] <= scr->cap;
+        if (fits) {
+            pdl_launch(linear_attn, dim3(heads, T), 256, 0, s, q, win, scr->rows, scr->cap, a, sink, heads, scale, out);
+            return true;
+        }
+    }
     if (one)
         pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                    heads, d, scale, out, Finish());
@@ -6078,8 +6323,13 @@ static void ar_trace_dump(const char* where) {
 }
 #endif
 
+void hc_split_late(const HcFuse& split, int T, cudaStream_t s) {
+#if !defined(STRATA_USE_HIP)
+    hc_split_late_kernel<<<(unsigned) std::max(1, T), 32, 0, s>>>(split);
+#endif
+}
 bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
-               const HcPost* hp) {
+               const HcPost* hp, HcOne* one) {
 #ifdef AR_TRACE
     { int cur = -1; cudaGetDevice(&cur); ar_trace_bind(cur);
       static int tick = 0;
@@ -6124,7 +6374,8 @@ bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             return v ? std::clamp(std::atoi(v), 0, 6) : 0;
         }();
         const bool five = ar5_rows && ar_one > 0 && (gguf::iq::bundle_mask & 262144u) &&
-                          a.nm == 4 && a.slots >= 4 && n >= 2 * 5120 && n <= ar5_rows * 5120 && n % 5120 == 0;
+                          a.nm == 4 && a.slots >= 4 && n >= 2 * 5120 && n % 5120 == 0 &&
+                          n <= (wide_rounds() && ar5_rows == 6 ? kWideRows : ar5_rows) * 5120;
         if (f16 && (n <= ar_one || five) && a.nm <= 4 && a.slots >= 2 && (gguf::iq::bundle_mask & 2048u)) {
 #if !defined(STRATA_USE_HIP)
             static const bool post = [] {
@@ -6133,6 +6384,29 @@ bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             }();
             if (post && hp && (gguf::iq::bundle_mask & (1u << 24)) && hp->dim == 5120 && hp->hc == 4 &&
                 a.nm == 4 && a.slots >= 4 && blocks >= 5 && (n == 5120 || five)) {
+                if (one != nullptr && n / 5120 <= kHcOneRows) {   // (DS4_HC_ONE)
+                    const int T = n / 5120;
+                    HcOneArgs o;
+                    o.x = x, o.rows = a.data, o.stride = a.stride, o.bflags = a.bflags;
+                    o.mi = mi, o.slot = slot, o.slots = a.slots, o.seq = seq, o.hp = *hp;
+                    o.split = one->split != nullptr, o.next = one->fn != nullptr;
+                    if (o.split) o.sp = *one->split;
+                    o.nx = one->next, o.fn = one->fn, o.mixes = const_cast<float*>(one->next.mixes);
+                    o.mix_eps = one->mix_eps, o.flag = one->flag, o.red = one->red, o.fseq = one->seq;
+                    const int grid = (o.split ? T : 0) + 5 + (o.next ? 4 * T + 24 : 0);
+                    switch (T) {
+#define HC_ONE(R) case R: pdl_launch(hc_one_kernel<R>, grid, kThreads, 0, s, o); break
+                        HC_ONE(1);
+                        HC_ONE(2);
+                        HC_ONE(3);
+                        HC_ONE(4);
+                        HC_ONE(5);
+                        HC_ONE(6);
+#undef HC_ONE
+                    }
+                    one->done = true;
+                    return true;
+                }
                 switch (n / 5120) {
 #define AR4_POST(R) case R: pdl_launch(ar4_post_kernel<R>, 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true
                     AR4_POST(1);
@@ -6141,6 +6415,12 @@ bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
                     AR4_POST(4);
                     AR4_POST(5);
                     AR4_POST(6);
+                    AR4_POST(7);
+                    AR4_POST(8);
+                    AR4_POST(9);
+                    AR4_POST(10);
+                    AR4_POST(11);
+                    AR4_POST(12);
 #undef AR4_POST
                 }
             }
