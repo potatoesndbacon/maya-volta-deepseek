@@ -2341,6 +2341,62 @@ __device__ void unb_project(float* __restrict__ y, const float* __restrict__ B, 
     const float k0 = s0 * c[0], k1 = s1 * c[1], k2 = s2 * c[2];
     for (int e = threadIdx.x; e < dim; e += blockDim.x) y[e] -= B[e] * k0 + B[dim + e] * k1 + B[2 * dim + e] * k2;
 }
+// MAYA_DS4_UNB_FAST=1 (opt-in; bundle bit 8): unb_project for rows of NV x 256 values in blocks of 256 - each thread's
+// values of y and B loaded first, then the same sums in the same order (the same bits): the plain loop waited on each
+// step's loads in turn (~11 us a launch on a V100S, ~6 us so)
+template <int NV>
+__device__ void unb_project_ld(float* __restrict__ y, const float* __restrict__ B, float s0, float s1, float s2, int dim) {
+    __shared__ float sh[3][32];
+    float v[NV], b0[NV], b1[NV], b2[NV];
+#pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        const int e = threadIdx.x + i * 256;
+        v[i] = y[e];
+        b0[i] = B[e];
+        b1[i] = B[dim + e];
+        b2[i] = B[2 * dim + e];
+    }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        a0 += b0[i] * v[i];
+        a1 += b1[i] * v[i];
+        a2 += b2[i] * v[i];
+    }
+    a0 = unb_wsum(a0);
+    a1 = unb_wsum(a1);
+    a2 = unb_wsum(a2);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = (int) (blockDim.x >> 5);
+    if (l == 0) { sh[0][w] = a0; sh[1][w] = a1; sh[2][w] = a2; }
+    __syncthreads();
+    if (w == 0) {
+        float c0 = l < nw ? sh[0][l] : 0.0f, c1 = l < nw ? sh[1][l] : 0.0f, c2 = l < nw ? sh[2][l] : 0.0f;
+        c0 = unb_wsum(c0);
+        c1 = unb_wsum(c1);
+        c2 = unb_wsum(c2);
+        __syncwarp();
+        if (l == 0) { sh[0][0] = c0; sh[1][0] = c1; sh[2][0] = c2; }
+    }
+    __syncthreads();
+    const float k0 = s0 * sh[0][0], k1 = s1 * sh[1][0], k2 = s2 * sh[2][0];
+#pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        float x = v[i];
+        x -= b0[i] * k0 + b1[i] * k1 + b2[i] * k2;
+        y[threadIdx.x + i * 256] = x;
+    }
+}
+__device__ __forceinline__ void unb_project_any(float* y, const float* B, float s0, float s1, float s2, int dim, bool fast) {
+    if (fast && dim == 20 * 256 && blockDim.x == 256) unb_project_ld<20>(y, B, s0, s1, s2, dim);
+    else unb_project(y, B, s0, s1, s2, dim);
+}
+static bool unb_fast() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_DS4_UNB_FAST");
+        return v != nullptr && std::atoi(v) == 1;
+    }();
+    return on && (iq::bundle_mask & 256u);
+}
 // pick (t, i)'s row, or -1 (not an edited expert's, not on the device, outside the rows given); sl its slot
 __device__ __forceinline__ int unb_row(const UnbMap& m, int t, int i, int& sl) {
     const int e = t * 8 + i;
@@ -2355,11 +2411,11 @@ __device__ __forceinline__ int unb_row(const UnbMap& m, int t, int i, int& sl) {
     return e;
 }
 __global__ void __launch_bounds__(256) unb_project_picks_kernel(float* y, size_t ld, const UnbMap m, const float* B,
-                                                                float s0, float s1, float s2, int dim) {
+                                                                float s0, float s1, float s2, int dim, bool fast) {
     int sl;
     const int r = unb_row(m, blockIdx.y, blockIdx.x, sl);
     if (r < 0) return;
-    unb_project(y + (size_t) r * ld, B, s0, s1, s2, dim);
+    unb_project_any(y + (size_t) r * ld, B, s0, s1, s2, dim, fast);
 }
 template <typename V>
 __device__ __forceinline__ void unb_mul(V& x, float d) { x *= d; }
@@ -2378,8 +2434,8 @@ __global__ void __launch_bounds__(256) unb_scale_picks_kernel(V* h, size_t ld, c
     for (int c = threadIdx.x; c < n; c += blockDim.x) unb_mul(row[c], dr[c]);
 }
 __global__ void __launch_bounds__(256) unb_project_rows_kernel(float* y, size_t ld, const float* B, float s0, float s1,
-                                                               float s2, int dim) {
-    unb_project(y + (size_t) blockIdx.x * ld, B, s0, s1, s2, dim);
+                                                               float s2, int dim, bool fast) {
+    unb_project_any(y + (size_t) blockIdx.x * ld, B, s0, s1, s2, dim, fast);
 }
 template <typename V>
 __global__ void __launch_bounds__(256) unb_scale_cols_kernel(V* x, size_t ld, const float* d, int n) {
@@ -2421,7 +2477,7 @@ __global__ void __launch_bounds__(256) unb_lora_u_kernel(float* y, size_t ldy, c
 void unb_project_picks(float* y, size_t ld, int T, const UnbMap& m, const float* B, const float s[3], int dim,
                        cudaStream_t st) {
     if (T <= 0 || m.k <= 0) return;
-    unb_project_picks_kernel<<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(y, ld, m, B, s[0], s[1], s[2], dim);
+    unb_project_picks_kernel<<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(y, ld, m, B, s[0], s[1], s[2], dim, unb_fast());
 }
 void unb_scale_picks(float* h, size_t ld, int T, const UnbMap& m, const float* d, size_t dld, int n, cudaStream_t st) {
     if (T <= 0 || m.k <= 0 || d == nullptr) return;
@@ -2433,7 +2489,7 @@ void unb_scale_picks_f16(uint16_t* h, size_t ld, int T, const UnbMap& m, const f
     unb_scale_picks_kernel<uint16_t><<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(h, ld, m, d, dld, n);
 }
 void unb_project_rows(float* y, size_t ld, int T, const float* B, const float s[3], int dim, cudaStream_t st) {
-    if (T > 0) unb_project_rows_kernel<<<(unsigned) T, 256, 0, st>>>(y, ld, B, s[0], s[1], s[2], dim);
+    if (T > 0) unb_project_rows_kernel<<<(unsigned) T, 256, 0, st>>>(y, ld, B, s[0], s[1], s[2], dim, unb_fast());
 }
 void unb_scale_cols(float* x, size_t ld, int T, const float* d, int n, cudaStream_t st) {
     if (T > 0 && d != nullptr && n > 0) unb_scale_cols_kernel<float><<<(unsigned) T, 256, 0, st>>>(x, ld, d, n);

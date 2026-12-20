@@ -1591,6 +1591,101 @@ void test_persist(cudaStream_t s) {
     }
 }
 
+// --unb-fast: MAYA_DS4_UNB_FAST (bundle bit 8) - the Unbound projection of edited picks and of whole rows with each
+// thread's values loaded first, bit for bit the plain loop's (rows of 5120 and of other sizes, picks off the device,
+// inputs of mixed scale), then the time of a launch each way
+void test_unb_fast(cudaStream_t s) {
+    setenv("MAYA_DS4_UNB_FAST", "1", 1);
+    const unsigned keep = gg::iq::bundle_mask;
+    std::mt19937 r2(31);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int K = 6, NEXP = 384;
+    std::vector<int> slot(NEXP, -1);
+    int ns = 0;
+    for (int e = 0; e < NEXP; ++e)
+        if (r2() % 3 == 0) slot[e] = ns++;
+    int* dslot = dev(slot);
+    cudaEvent_t ea, eb;
+    CU(cudaEventCreate(&ea));
+    CU(cudaEventCreate(&eb));
+    int bad = 0, cases = 0;
+    for (int D : {5120, 4096, 7168}) {
+        std::vector<float> B(3 * (size_t) D);
+        for (auto& x : B) x = nd(r2) * 0.014f;
+        float* dB = dev(B);
+        const float sc[3] = {0.93f, 0.71f, 0.45f};
+        for (int T : {1, 2, 3, 4, 6, 8, 12, 16}) {
+            std::vector<int> ridx((size_t) T * 8, -1);
+            std::vector<unsigned long long> plan((size_t) T * 8, 0ull);
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < K; ++i) {
+                    ridx[t * 8 + i] = (int) (r2() % NEXP);
+                    plan[t * 8 + i] = r2() % 10 ? 1ull : 0ull;
+                }
+            int* dr = dev(ridx);
+            unsigned long long* dp = dev(plan);
+            gg::UnbMap m;
+            m.ridx = dr;
+            m.slot = dslot;
+            m.n_exp = NEXP;
+            m.plan = dp;
+            m.k = K;
+            std::vector<float> y((size_t) T * 8 * D);
+            for (int rep = 0; rep < 8; ++rep) {
+                for (auto& x : y) x = nd(r2) * (rep % 3 == 0 ? 50.0f : 1.0f);
+                for (int rows = 0; rows < 2; ++rows) {
+                    std::vector<float> out[2];
+                    for (int f = 0; f < 2; ++f) {
+                        gg::iq::bundle_mask = f ? (keep | 256u) : (keep & ~256u);
+                        float* dy = dev(y);
+                        if (rows) gg::unb_project_rows(dy, (size_t) D, T * 8, dB, sc, D, s);
+                        else gg::unb_project_picks(dy, (size_t) D, T, m, dB, sc, D, s);
+                        CU(cudaStreamSynchronize(s));
+                        out[f] = host(dy, y.size());
+                        cudaFree(dy);
+                    }
+                    ++cases;
+                    if (!same_bits(out[0], out[1])) {
+                        ++bad;
+                        std::printf("  FAIL D %d T %d %s: differs\n", D, T, rows ? "rows" : "picks");
+                    }
+                    if (same_bits(out[0], y)) {
+                        ++bad;
+                        std::printf("  FAIL D %d T %d %s: nothing projected\n", D, T, rows ? "rows" : "picks");
+                    }
+                }
+            }
+            if (D == 5120 && (T == 1 || T == 6 || T == 12)) {
+                float* dy = dev(y);
+                float us[2];
+                for (int f = 0; f < 2; ++f) {
+                    gg::iq::bundle_mask = f ? (keep | 256u) : (keep & ~256u);
+                    std::vector<float> v;
+                    for (int rep = 0; rep < 5; ++rep) {
+                        CU(cudaEventRecord(ea, s));
+                        for (int i = 0; i < 200; ++i) gg::unb_project_picks(dy, (size_t) D, T, m, dB, sc, D, s);
+                        CU(cudaEventRecord(eb, s));
+                        CU(cudaEventSynchronize(eb));
+                        float ms = 0;
+                        CU(cudaEventElapsedTime(&ms, ea, eb));
+                        v.push_back(ms * 1000.0f / 200);
+                    }
+                    std::sort(v.begin(), v.end());
+                    us[f] = v[2];
+                }
+                std::printf("unb_project_picks D %d T %2d: %.2f us a launch plain, %.2f loaded first\n", D, T, us[0], us[1]);
+                cudaFree(dy);
+            }
+            cudaFree(dr), cudaFree(dp);
+        }
+        cudaFree(dB);
+    }
+    gg::iq::bundle_mask = keep;
+    g_fail += bad;
+    std::printf("unb fast: %s (%d comparisons)\n", bad ? "FAIL" : "ok    bit for bit the plain loop's", cases);
+    cudaFree(dslot);
+}
+
 // --win-cap [reps]: MAYA_IQ_NE_CAP (upstream #1971) on DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS's expert type pairs (gate / up,
 // down; the layers of each) at TP4's shares of n_ff 2304 (768 and 512): windows of 1..12 rows, 6 picks a row, spread
 // over 48 experts, half of them the row before's, or every row the same six (an expert of T entries: more passes).
@@ -3681,6 +3776,12 @@ int main(int argc, char** argv) {
         bench(s);
         bench_q(s);
         return 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--unb-fast") == 0) {
+        test_unb_fast(s);
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--win-cap") == 0) {   // [reps, 7; 0: the bits alone]
         test_win_cap(s, argc >= 3 ? std::atoi(argv[2]) : 7);
