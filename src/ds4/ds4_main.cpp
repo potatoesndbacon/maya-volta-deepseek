@@ -2144,6 +2144,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 break;
             }
             std::printf("T %d\n", tok);
+                    if (std::getenv("MAYA_LAB_IDS")) std::fprintf(stderr,"LABID %lld %d\n", 0LL, tok);
             if (tr_first == 0) tr_first = now_ms();
             if (r.logprobs >= 0) lp_out(-1, tok, tok_lp);
             beat();
@@ -2646,6 +2647,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         break;
                     }
                     std::printf("T %lld %d\n", a.r.rid, a.tok);
+                    if (std::getenv("MAYA_LAB_IDS")) std::fprintf(stderr,"LABID %lld %d\n", a.r.rid, a.tok);
                     if (a.r.logprobs >= 0) lp_out(a.r.rid, a.tok, a.tok_lp);
                     beat();
                     ++a.produced;

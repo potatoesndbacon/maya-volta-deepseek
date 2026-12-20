@@ -1024,6 +1024,10 @@ struct Layer {
     std::vector<int> last_picks;                // the picks of a run's last rows through the layer, kPicks a row (warm_after)
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
+    // One history per layer. Rankings affect staging only, never router logits.
+    struct X4Hint { int next=-1, strength=0, last=-100, last_pref=-100; };
+    std::vector<X4Hint> hints;
+    std::vector<int> previous_miss;
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
     bool swap_pending = false;
     int sw_in = -1;                             // the expert a pending swap brings in (the recent slots leave it be)
@@ -1051,6 +1055,8 @@ struct Layer {
     uint8_t* undo_ring = nullptr;
     float *undo_kv = nullptr, *undo_sc = nullptr;
     unsigned long long* vram_tab = nullptr;     // device [n_exp]
+    unsigned long long* shadow_tab = nullptr;
+    std::vector<unsigned long long> shadow_host;
     unsigned long long* miss_tab = nullptr;     // (DS4_GPU_MISS) device [n_exp]: the pinned copy's address, or 0
     std::vector<unsigned long long> miss_host;  // ... and the host's own copy of it (the lead's)
     std::vector<std::array<x3::Mat, 3>> vm;     // expert -> its gate, up, down as EXL3 views of its VRAM blob
@@ -2021,6 +2027,7 @@ struct Model::Impl {
     MissFetch miss_args(const Layer& l0, const Layer& x, const Dev& d, int T) const {
         MissFetch a{};
         a.htab = x.miss_tab;
+        a.shadow = x.shadow_tab;
         a.idx = d.ridx, a.w = d.rw, a.plan_ptr = d.plan_ptr;
         a.scratch = d.miss_scr, a.stride = d.miss_stride;
         const int t2 = gg::expert_type(l0.lay, 2);
@@ -2111,6 +2118,56 @@ struct Model::Impl {
             }
         }
         miss_on = n_tab > 0;
+        // Only fill after the original per-format checks. Use the exact same rank gather as a regular miss.
+        const int extra = (int)env_f("MAYA_LAB_EXTRA_MB",0);
+        if (miss_on && extra>0 && devs.size()==3 && devs[0].id==0) {
+            Dev& d=devs[0];
+            CK(cudaSetDevice(d.id));
+            size_t freeb=0,totalb=0;
+            CK(cudaMemGetInfo(&freeb,&totalb));
+            const size_t safe=896ull<<20;
+            const size_t limit=std::min((size_t)extra<<20,freeb>safe?freeb-safe:0);
+            struct Candidate {double rank;int layer,e;size_t bytes;};
+            std::vector<Candidate> cand;
+            for (Layer& l:L) {
+                if (l.nm!=3 || l.mtp || l.miss_host.empty() || member(l,0).dev!=0) continue;
+                Layer& x=member(l,0);
+                std::fprintf(stderr,"ASYM layer %d widths %d %d %d\n",l.il,x.ffn,member(l,1).ffn,member(l,2).ffn);
+                const size_t bytes=align256(unit(x));
+                if (!bytes || bytes>d.miss_stride || l.heat.size()<(size_t)l.n_exp) continue;
+                x.shadow_host.assign(l.n_exp,0);
+                for(int e=0;e<l.n_exp;e++) if(l.miss_host[e]) cand.push_back({l.heat[e],l.il,e,bytes});
+            }
+            std::stable_sort(cand.begin(),cand.end(),[](const Candidate&a,const Candidate&b){return a.rank>b.rank;});
+            size_t used=0;
+            uint8_t* pool=nullptr;
+            if(limit && !cand.empty() && !dalloc(d,pool,limit,err)) return false;
+            int kept=0;
+            std::vector<int> ix(kPicks,0);
+            std::vector<float> w(kPicks,0); w[0]=1;
+            CK(cudaMemcpy(d.rw,w.data(),w.size()*sizeof(float),cudaMemcpyHostToDevice));
+            for (auto c:cand) {
+                if(c.bytes>limit-used) continue;
+                Layer& l=L[c.layer]; Layer& x=member(l,0);
+                ix[0]=c.e;
+                CK(cudaMemcpyAsync(d.ridx,ix.data(),ix.size()*sizeof(int),cudaMemcpyHostToDevice,d.st));
+                auto a=miss_args(l,x,d,1);
+                a.scratch=pool+used; a.cap=1; a.stride=c.bytes;
+                if(!miss_fetch(a,miss_blocks,d.st)){err="extra slice gather failed";return false;}
+                CK(cudaStreamSynchronize(d.st));
+                x.shadow_host[c.e]=(unsigned long long)(pool+used);
+                used+=c.bytes; ++kept;
+            }
+            for (Layer& l:L) {
+                if(l.nm!=3 || l.mtp || l.miss_host.empty() || member(l,0).dev!=0) continue;
+                Layer& x=member(l,0);
+                if(x.shadow_host.empty()) continue;
+                if(!dalloc(d,x.shadow_tab,x.shadow_host.size(),err))return false;
+                CK(cudaMemcpy(x.shadow_tab,x.shadow_host.data(),x.shadow_host.size()*8,cudaMemcpyHostToDevice));
+            }
+            CK(cudaMemset(d.plan_ptr,0,kPicks*8));
+            std::fprintf(stderr,"ASYM GPU0 kept %d of %zu slices, %zu MiB used, %zu MiB pool\n",kept,cand.size(),used>>20,limit>>20);
+        }
         std::fprintf(stderr, "ds4: DS4_GPU_MISS: the GPUs pull a missed expert from pinned RAM themselves: %d layers, %d slots "
                              "a GPU (%.0f MiB on CUDA%d), %d format checks passed%s\n",
                      n_tab, miss_cap_env, (double) miss_cap_env * (double) devs[0].miss_stride / 1048576.0, devs[0].id, n_chk,
@@ -13414,9 +13471,53 @@ struct Model::Impl {
         for (auto& u : tick_upd) u.clear();
         tick_jobs.clear();
     }
+    const int x4_mode = (int)env_f("MAYA_LAB_X4",0);
+    const bool x4_log = std::getenv("MAYA_LAB_COUNTERS") != nullptr;
+    std::atomic<long long> local_saved{0},local_total{0};
+    int x4_step=0;
+    long long x4_misses=0, x4_repeat=0, x4_swaps=0, x4_ahead=0, x4_predictions=0;
+    void x4_plan(Layer& l, std::vector<int>& hits) {
+        if (l.hints.empty()) l.hints.resize(l.n_exp);
+        auto& h=l.hints;
+        int guess=-1, confidence=0, target=-1;
+        for (int e:hits) {
+            auto& k=h[e];
+            if (target<0 || l.heat[e]>l.heat[target]) target=e;
+            if (k.strength>confidence && x4_step-k.last<64 && k.next>=0 &&
+                l.slot[k.next]<0 && x4_step-h[k.next].last_pref>4) {
+                guess=k.next; confidence=k.strength;
+            }
+        }
+        // Bounded heavy-hitter sketch of the next likely missed expert.
+        for (int e:l.previous_miss) {
+            auto& k=h[e];
+            if (k.last+1!=x4_step) continue;
+            if (k.next==target) k.strength=std::min(7,k.strength+1);
+            else if (k.strength<=1) { k.next=target; k.strength=1; }
+            else --k.strength;
+        }
+        l.previous_miss.clear();
+        for (int e:hits) {
+            if (h[e].last==x4_step) continue;
+            if (x4_step-h[e].last<=8) ++x4_repeat;
+            h[e].last=x4_step;
+            l.previous_miss.push_back(e);
+        }
+        if (x4_mode>=2 && guess>=0 && confidence>=2 && h[guess].last!=x4_step &&
+            x4_step-h[guess].last<=16 && miss_on && !l.miss_host.empty() &&
+            l.miss_host[guess] && l.nm==3 && !l.mtp && !l.swap_pending) {
+            hits.push_back(guess);
+            ++x4_predictions;
+        }
+    }
     void cache_tick(int T) {
         miss_drain();
         if (in_break) return;   // (DS4_READ_BREAK: a chunk is half through, its copies planned by the slots as they are)
+        ++x4_step;
+        if (x4_log && (x4_step%16)==0 && local_total)
+            std::fprintf(stderr,"ASYM hits %lld of %lld\n",local_saved.load(),local_total.load());
+        if (x4_log && (x4_step%16)==0)
+            std::fprintf(stderr,"X4STAT %d %lld %lld %lld %lld %lld %lld\n",x4_step,x4_misses,x4_repeat,x4_swaps,x4_predictions,x4_ahead,(long long)rc_fills_started);
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -13594,6 +13695,20 @@ struct Model::Impl {
             if (l.cpu_hits.empty()) continue;
             std::vector<int> hits;
             hits.swap(l.cpu_hits);
+            if (x4_log || x4_mode) {
+                x4_misses+=hits.size();
+                x4_plan(l,hits);
+            }
+            auto priority=[&](int e) {
+                float score=l.heat[(size_t)e];
+                if (x4_mode && l.nm==3 && !l.mtp) {
+                    const auto& k=l.hints[e];
+                    // Reuse within this window is a strong predictor. Keep the original heat floor for admission.
+                    if (k.last!=x4_step) score+=2.0f;
+                    else if (std::count(hits.begin(),hits.end(),e)>1) score+=1.0f;
+                }
+                return score;
+            };
             int best = -1, vin = -1;
             for (int e : hits) {
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
@@ -13601,7 +13716,7 @@ struct Model::Impl {
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
                 //  name them)
                 if (!filling && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && !(l.hr_n > 0 && hr_filling(l, e)) &&
-                    (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
+                    (best < 0 || priority(e) > priority(best)))
                     best = e;
             }
             if (best >= 0 && l.spare_vram >= 0 && !l.swap_pending && sw_inflight < c_inflight) {   // VRAM: the hottest in
@@ -13614,6 +13729,11 @@ struct Model::Impl {
                 }
                 if (cold >= 0 && l.heat[(size_t) best] > l.heat[(size_t) cold] * c_margin + c_bonus) {
                     l.swap_pending = true;
+                    ++x4_swaps;
+                    if (x4_mode && l.hints[best].last!=x4_step) {
+                        ++x4_ahead;
+                        l.hints[best].last_pref=x4_step;
+                    }
                     l.sw_in = best;
                     ++sw_inflight;
                     vin = best;
@@ -16625,6 +16745,10 @@ struct Model::Impl {
                 int heavy = 0, cold = 0, heavy_cpu = 0;
                 int mt[kWin * kPicks];   // (DS4_GPU_MISS: the experts the GPUs pull themselves)
                 const int n_mt = miss_on ? miss_list(l, r, T, mt) : 0;
+                if(n_mt && l.nm==3 && !member(l,0).shadow_host.empty()){
+                    local_total+=n_mt;
+                    for(int i=0;i<n_mt;i++) local_saved+=member(l,0).shadow_host[mt[i]]!=0;
+                }
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     if (dsk || rsk)
@@ -24079,7 +24203,7 @@ struct Model::Impl {
         bool one_ran = false;   // (they went with it)
         auto reduce_post = [&](float* y, const float* post, const float* comb, const Layer* nx, bool nx_ffn) -> bool {
             const HcPost hp{d.h, post, comb, D, H, d.h2};
-            const bool can_post = nm == 4 && !hs && abl_on.empty();
+            const bool can_post = (nm == 4 || nm == 3) && !hs && abl_on.empty();   // (TP3: the three-member post in allreduce; DS4_HC_ONE stays four-member)
             HcOne one;
             one_ran = false;
             const bool use = fuse && can_post && T <= kHcOneRows && d.one_flag != nullptr && dump_l == nullptr &&

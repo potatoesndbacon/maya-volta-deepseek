@@ -490,6 +490,7 @@ bool route_rank_bias(int T, float& rs_b);
 /// (DS4_GPU_MISS) after the routing: the window's picks whose experts are in pinned RAM, pulled by the GPU into scratch
 /// slots (a member's own rows / columns of each matrix) and put into the plan.  See miss_fetch_kernel.
 struct MissFetch {
+    const unsigned long long* shadow = nullptr;  // immutable local slices indexed by expert
     const unsigned long long* htab;   // device [n_exp]: the pinned copy's address, 0: in VRAM or no copy
     const int* idx;                   // [T][kPicks]
     const float* w;                   // [T][kPicks]; 0: a dropped pick

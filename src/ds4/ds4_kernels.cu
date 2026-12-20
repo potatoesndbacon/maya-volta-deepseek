@@ -3454,9 +3454,10 @@ __global__ void __launch_bounds__(kMissWarps * 32) miss_fetch_kernel(const MissF
                 if (j == m) {
                     if (m >= a.cap) continue;
                     ids[m] = e;
-                    src[m++] = h;
+                    src[m++] = a.shadow && a.shadow[e] ? 0ull : h;
                 }
-                if (blockIdx.x == 0) a.plan_ptr[q] = (unsigned long long) (a.scratch + (size_t) j * a.stride);
+                // Keep the same unique-ID numbering and capacity as the CPU mirror.
+                if (blockIdx.x == 0) a.plan_ptr[q] = src[j] ? (unsigned long long) (a.scratch + (size_t) j * a.stride) : a.shadow[e];
             }
         n = m;
     }
@@ -3466,6 +3467,7 @@ __global__ void __launch_bounds__(kMissWarps * 32) miss_fetch_kernel(const MissF
     const int np = (int) ((a.gu_bytes + kMissPiece - 1) / kMissPiece), per = 2 * np + a.rows;
     for (int q = blockIdx.x * kMissWarps + w; q < n * per; q += gridDim.x * kMissWarps) {
         const int j = q / per, r = q % per;
+        if (!src[j]) continue;
         const uint8_t* h = reinterpret_cast<const uint8_t*>(src[j]);
         uint8_t* d = a.scratch + (size_t) j * a.stride;
         if (r < 2 * np) {
@@ -4261,9 +4263,9 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
             }
 }
 
-// TP4, 5120 floats per row. Each of five blocks exchanges the same 256 float4s of each row.
+// TP3 or TP4, 5120 floats per row. Each of five blocks exchanges the same 256 float4s of each row.
 // The system fence, flags, slot rotation and rank order are those of ar_one16_kernel.
-template <int Rows>
+template <int Rows, int Members = 4>
 __global__ void __launch_bounds__(kThreads) ar4_post_kernel(float* x, float* rows, size_t stride, unsigned* bflags,
                                                             int mi, int slot, int slots, unsigned seq, HcPost hp) {
     pdl_wait();
@@ -4282,18 +4284,18 @@ __global__ void __launch_bounds__(kThreads) ar4_post_kernel(float* x, float* row
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = seq;
-    if (threadIdx.x < 4 && (int) threadIdx.x != mi) wait_at_least(flag(threadIdx.x), seq);
+    if (threadIdx.x < Members && (int) threadIdx.x != mi) wait_at_least(flag(threadIdx.x), seq);
     __syncthreads();
-    uint2 u[4][Rows];
+    uint2 u[Members][Rows];
 #pragma unroll
-    for (int m = 0; m < 4; ++m)
+    for (int m = 0; m < Members; ++m)
 #pragma unroll
         for (int j = 0; j < Rows; ++j) u[m][j] = m == mi ? local[j] : ld_fresh(row(m) + q0 + step * j);
 #pragma unroll
     for (int j = 0; j < Rows; ++j) {
         float4 v = from_h4(u[0][j]);
 #pragma unroll
-        for (int m = 1; m < 4; ++m) {
+        for (int m = 1; m < Members; ++m) {
             const float4 p = from_h4(u[m][j]);
             v.x = __fadd_rn(v.x, p.x);
             v.y = __fadd_rn(v.y, p.y);
@@ -4522,6 +4524,51 @@ __global__ void __launch_bounds__(kThreads) hc_one_kernel(const HcOneArgs a) {
     if (wg >= Rows) return;   // (warp t ends row t: block_sum's second step)
     const float va = warp_sum(lane < 8 ? rd[wg][0][lane] : 0.0f), vs = warp_sum(lane < 8 ? rd[wg][1][lane] : 0.0f);
     if (lane == 0) a.mixes[wg * 32 + b] = va * rsqrtf(vs / (float) HD + a.mix_eps);
+}
+// TP3 independent row tiles for speculative verification.
+template <int Members>
+__global__ void __launch_bounds__(kThreads) lab_tile_post_kernel(float* x, float* rows, size_t stride, unsigned* bflags,
+                                                            int mi, int slot, int slots, unsigned seq, HcPost hp) {
+    pdl_wait();
+    constexpr int Rows = 1;
+    const int token = blockIdx.x / 5;
+    const int col = blockIdx.x % 5 * 256 + threadIdx.x;
+    const int q0 = token * 1280 + col;
+    constexpr int step = 1280;
+    auto row = [&](int m) { return (uint2*) (rows + ((size_t) m * slots + slot) * stride); };
+    auto flag = [&](int m) { return bflags + (((size_t) m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
+    const float4* x4 = (const float4*) x;
+    uint2 local[Rows];
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+        const int q = q0 + step * j;
+        local[j] = to_h4(sat4(x4[q]));
+        row(mi)[q] = local[j];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = seq;
+    if (threadIdx.x < Members && (int) threadIdx.x != mi) wait_at_least(flag(threadIdx.x), seq);
+    __syncthreads();
+    uint2 u[Members][Rows];
+#pragma unroll
+    for (int m = 0; m < Members; ++m)
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) u[m][j] = m == mi ? local[j] : ld_fresh(row(m) + q0 + step * j);
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+        float4 v = from_h4(u[0][j]);
+#pragma unroll
+        for (int m = 1; m < Members; ++m) {
+            const float4 p = from_h4(u[m][j]);
+            v.x = __fadd_rn(v.x, p.x);
+            v.y = __fadd_rn(v.y, p.y);
+            v.z = __fadd_rn(v.z, p.z);
+            v.w = __fadd_rn(v.w, p.w);
+        }
+        const float4 r = from_h4(to_h4(sat4(v)));
+        hc_post4(r, token, col * 4, hp);
+    }
 }
 #endif
 
@@ -6421,6 +6468,41 @@ bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             const char* v = std::getenv("MAYA_DS4_AR5_ROWS");
             return v ? std::clamp(std::atoi(v), 0, 6) : 0;
         }();
+        // Opt-in TP3 for the 5120-wide DeepSeek decode. Preserve slot barriers, rank
+        // order and FP16 round trips. Side-stream and ablation callers pass no hp.
+#if !defined(STRATA_USE_HIP)
+        static const int tp3_rows = [] {
+            const char* v = std::getenv("MAYA_LAB_TP3_ROWS");
+            return v ? std::clamp(std::atoi(v), 0, 6) : 0;
+        }();
+        if (tp3_rows && a.nm == 3 && f16 && ar_one > 0 && a.slots >= 4 && blocks >= 5 &&
+            hp && hp->dim == 5120 && hp->hc == 4 && n > 0 && n <= 5120 * tp3_rows && n % 5120 == 0 &&
+            (gguf::iq::bundle_mask & 2048u) && (gguf::iq::bundle_mask & (1u << 24))) {
+            static const bool announced = [] {
+                std::fprintf(stderr, "lab: TP3 allreduce + HC post active (row cap %d)\n",tp3_rows);
+                return true;
+            }();
+            (void) announced;
+            static const bool tile = [] {
+                const char* v = std::getenv("MAYA_LAB_TILE");
+                return v && std::atoi(v) == 1;
+            }();
+            if (tile && n / 5120 * 5 <= kArBlocks) {
+                static const bool once = [] { std::fprintf(stderr,"lab: independent TP3 tiles active\n"); return true; }();
+                (void)once;
+                pdl_launch(lab_tile_post_kernel<3>, n / 5120 * 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp);
+                return true;
+            }
+            switch (n / 5120) {
+                case 1: pdl_launch((ar4_post_kernel<1,3>), 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true;
+                case 2: pdl_launch((ar4_post_kernel<2,3>), 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true;
+                case 3: pdl_launch((ar4_post_kernel<3,3>), 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true;
+                case 4: pdl_launch((ar4_post_kernel<4,3>), 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true;
+                case 5: pdl_launch((ar4_post_kernel<5,3>), 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true;
+                case 6: pdl_launch((ar4_post_kernel<6,3>), 5, kThreads, 0, s, x, a.data, a.stride, a.bflags, mi, slot, a.slots, seq, *hp); return true;
+            }
+        }
+#endif
         const bool five = ar5_rows && ar_one > 0 && (gguf::iq::bundle_mask & 262144u) &&
                           a.nm == 4 && a.slots >= 4 && n >= 2 * 5120 && n % 5120 == 0 &&
                           n <= (wide_rounds() && ar5_rows == 6 ? kWideRows : ar5_rows) * 5120;
