@@ -38,6 +38,7 @@ import os
 import queue
 import socket
 import re
+import secrets
 import subprocess
 import struct
 import sys
@@ -1476,6 +1477,19 @@ class StrataEngine:
                 StrataEngine.logprob_key(sampling))
 
     @staticmethod
+    def own_draws(sampling: dict) -> dict:
+        """The sampling with a random seed where neither the request nor the config names one.  On an engine that runs
+        several conversations each request's draws start at the beginning of its seed's stream; without a seed that was
+        one stream for all, so the same prompt sent again ("try again") drew the same numbers and mostly gave the same
+        answer.  A seed of its own (above 0) goes as it is, and a greedy request draws nothing."""
+        t, seed = sampling.get("temperature"), sampling.get("seed")
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
+            return sampling
+        if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
+            return sampling
+        return {**sampling, "seed": 1 + secrets.randbelow(2 ** 31 - 1)}
+
+    @staticmethod
     def penalty_keys(sampling: dict) -> str:
         """The repetition / frequency / presence penalties (llama.cpp's repeat_penalty and repeat_last_n are read as
         repetition_penalty and penalty_last_n): only the ones that change something, and their window with them.  ""
@@ -1758,7 +1772,7 @@ class StrataEngine:
         self._tls.rid = rid
         self.progress = None
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        keys = self.sampling_keys(self.own_draws(sampling or {})) + f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:

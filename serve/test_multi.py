@@ -189,6 +189,64 @@ class Interleaved(unittest.TestCase):
             self.assertEqual(out[k], [k * 1000 + 1000 + i for i in range(4)], k)
 
 
+class OwnDraws(unittest.TestCase):
+    """Each conversation's draws start at the beginning of its seed's stream, so requests without a seed all drew the
+    same numbers: the same prompt sent again mostly gave the same answer.  They get a random seed each; a seed the
+    request or the config names goes as it is, and a greedy request gets none."""
+
+    def setUp(self):
+        self.engine = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["3"])
+        self.lines, pipe = [], self.engine.proc.stdin
+        self.pipe = pipe
+        outer = self
+
+        class Tap:
+            def write(self, text):
+                outer.lines.append(text)
+                return pipe.write(text)
+
+            def __getattr__(self, name):
+                return getattr(pipe, name)
+        self.engine.proc.stdin = Tap()
+
+    def tearDown(self):
+        self.engine.proc.stdin = self.pipe
+        self.engine.close()
+
+    def seeds(self, sampling, n=1):
+        """The seed= of each of n requests' GEN lines, None for a line without one; the caller's dict is left alone."""
+        self.lines.clear()
+        before = None if sampling is None else dict(sampling)
+        for _ in range(n):
+            got = [t for t in self.engine.generate([1, 2, 3], 3, sampling, threading.Event()) if t is not None]
+            self.assertEqual(got, [1001, 1002, 1003])
+        self.assertEqual(sampling, before)
+        out = []
+        for line in self.lines:
+            f = line.split()
+            if f and f[0] == "GEN":
+                keys = [x[5:] for x in f if x.startswith("seed=")]
+                self.assertLessEqual(len(keys), 1)
+                out.append(int(keys[0]) if keys else None)
+        self.assertEqual(len(out), n)
+        return out
+
+    def test_requests_without_a_seed_get_different_ones(self):
+        for sampling in ({"temperature": 1.0}, {"temperature": 1.0, "seed": None}, {"temperature": 1.0, "seed": 0},
+                         {"temperature": 1.0, "seed": -1}, {"temperature": 1.0, "seed": True}):
+            got = self.seeds(sampling, 6)
+            self.assertTrue(all(s is not None and 0 < s < 2 ** 31 for s in got), (sampling, got))
+            self.assertGreaterEqual(len(set(got)), 5, (sampling, got))
+
+    def test_a_seed_that_was_asked_for_goes_as_it_is(self):
+        self.assertEqual(self.seeds({"temperature": 1.0, "seed": 7}, 3), [7, 7, 7])
+        self.assertEqual(self.seeds({"temperature": 1.0, "seed": 2 ** 40}), [2 ** 40])
+
+    def test_a_greedy_request_gets_none(self):
+        self.assertEqual(self.seeds({"temperature": 0}, 2), [None, None])
+        self.assertEqual(self.seeds({"temperature": 0.0, "seed": 7}), [None])
+
+
 class Places(unittest.TestCase):
     def test_n_requests_hold_n_places_and_a_whole_waits_for_all(self):
         lock = FairLock(3)

@@ -280,6 +280,11 @@ fails an allocation instead of paging, but on Windows a reason to raise the rese
 
 ## Repeatable answers
 
+An answer drawn at a `temperature` above 0 repeats only with the same `seed` (a whole number above 0, in the request or the
+config's `"sampling"`). With an engine that runs several conversations at once (`--parallel`), a request without one gets
+a random seed from the server, so sending the same prompt again gives a fresh answer. Before 20 December 2026 all such
+requests drew the same numbers and mostly repeated themselves.
+
 A greedy request (`temperature` 0) returns the same tokens after a restart only if every expert is computed by the same
 path each time. With the CPU lane on it is not: a RAM-tier expert goes to the lane or over PCIe to the GPU depending on
 where it sits, and the two paths round differently - the GPU's kernels quantise the activations in blocks of 32 values,
