@@ -1546,6 +1546,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                       ex > 0 ? 1.0 - (cx + sx + hx) / ex : 1.0, cx / fed, (double) (s.ram_experts - s_dec.ram_experts) / fed,
                       (double) (s.swaps - s_dec.swaps) / fed, (s.engram_ms - s_dec.engram_ms) / fed);
         out += b;
+        std::snprintf(b, sizeof b, " eg_crit_ms=%.3f", (s.eg_crit_ms - s_dec.eg_crit_ms) / fed);
+        out += b;
         if (sx > 0) {   // (the PCIe lane: experts a token streamed to the GPU)
             std::snprintf(b, sizeof b, " pcie=%.3f", sx / fed);
             out += b;

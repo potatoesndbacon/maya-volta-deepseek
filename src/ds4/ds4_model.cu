@@ -1760,6 +1760,37 @@ struct Model::Impl {
                                    // 32), 0 FP8
     std::atomic<int64_t> eg_rows_n{0}, eg_hits_n{0}, eg_reads_n{0}, eg_wait_ns{0}, eg_io_ns{0};
     std::atomic<int64_t> eg_pf_rows_n{0}, eg_pf_hits_n{0}, eg_pf_reads_n{0}, eg_pf_wait_ns{0}, eg_pf_io_ns{0};
+    // a window's Engram wait that holds the round up: each Engram layer's smallest wait of the cards that run it (the
+    // last card there waits least, and it is the one the layer's sums wait for) - engram_ms sums every card's
+    std::mutex eg_crit_mu;
+    uint64_t eg_crit_win = 0;
+    int eg_crit_n[8] = {};
+    int64_t eg_crit_min[8] = {};
+    std::atomic<int64_t> eg_crit_ns{0};
+    void eg_crit_note(uint64_t win, int li, int64_t ns) {
+        if (li < 0 || li >= 8) return;
+        std::lock_guard<std::mutex> lk(eg_crit_mu);
+        if (win != eg_crit_win) {   // (a new window: the last one's unfinished counts dropped)
+            eg_crit_win = win;
+            for (int i = 0; i < 8; ++i) eg_crit_n[i] = 0;
+        }
+        eg_crit_min[li] = eg_crit_n[li] == 0 ? ns : std::min(eg_crit_min[li], ns);
+        if (++eg_crit_n[li] == (int) devs.size()) {
+            eg_crit_ns += eg_crit_min[li];
+            eg_crit_n[li] = 0;
+        }
+    }
+    // MAYA_DS4_EG_Y1=1 (opt-in): one conversation's next token's Engram rows asked for as its drafting begins, as two or
+    // more conversations' are (DS4_EG_Y); DS4_SKIP_CTL's fifth byte '0' / '1' sets it for a run (tests)
+    std::atomic<int> eg_y1_ctl{-1};
+    bool eg_y1_on() const {
+        static const bool env = [] {
+            const char* v = std::getenv("MAYA_DS4_EG_Y1");
+            return v != nullptr && std::atoi(v) == 1;
+        }();
+        const int c = eg_y1_ctl.load(std::memory_order_relaxed);
+        return c >= 0 ? c != 0 : env;
+    }
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
     Exl3Lane lane_x;                            // (cpu_experts' view of them, ds4_cpu_exl3.hpp)
@@ -11903,6 +11934,7 @@ struct Model::Impl {
         st.eg_io_ms = (double) eg_io_ns.load() / 1e6;
         st.eg_pf_io_ms = (double) eg_pf_io_ns.load() / 1e6;
         st.eg_pf_wait_ms = (double) eg_pf_wait_ns.load() / 1e6;
+        st.eg_crit_ms = (double) eg_crit_ns.load() / 1e6;
         std::lock_guard<std::mutex> lk(eg_cache_mu);
         st.eg_cached = (int64_t) eg_cache.size();
         st.eg_cache_cap = (int64_t) eg_cache.capacity();
@@ -18204,6 +18236,7 @@ struct Model::Impl {
         dq_seed = seed;
         dq_counter = counter;
         bool ok;
+        eg_y_start1(y);   // (MAYA_DS4_EG_Y1; off: nothing)
         {
             NvRange nr("draft");
             ok = draft_(y, out, conf, err, max_n, conf_min, cum_min, min_n);
@@ -20631,6 +20664,8 @@ struct Model::Impl {
                 if (z == '0' || z == '1') down_zc_ctl.store(z - '0');
                 const int d2 = std::fgetc(f);
                 if (d2 == '0' || d2 == '1') down_2d_ctl.store(d2 - '0');
+                const int y1 = std::fgetc(f);   // (fifth byte: MAYA_DS4_EG_Y1 for the run)
+                if (y1 == '0' || y1 == '1') eg_y1_ctl.store(y1 - '0');
                 std::fclose(f);
             }
         if (sur == INT_MIN) {   // (DS4_SKIP_UNPICKED=alt: a run without, the next with)
@@ -22952,6 +22987,7 @@ struct Model::Impl {
         const bool eg_late = par && pk.eg_layers > 0 && eg_late_on() && (gg::iq::bundle_mask & 8192u);
         {
             NvRange nr("f.engram");
+            if (!eg_y.empty()) eg_y_end();   // (MAYA_DS4_EG_Y1's rows into the row cache: the window's hits)
             for (int li = 0; li < pk.eg_layers; ++li) {
                 EgBatch& b = *eg_win[(size_t) li];
                 if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
@@ -23816,7 +23852,9 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             if (wp.win != 0 && eg_late_win.load(std::memory_order_acquire) == wp.win)   // (DS4_EG_LATE: asked for now)
                 while (eg_ready_win.load(std::memory_order_acquire) != wp.win) std::this_thread::yield();
+            const int64_t eg_t0 = now_ns();
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
+            eg_crit_note(wp.win, l.eg, now_ns() - eg_t0);
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
             for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
                 CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
@@ -24554,6 +24592,21 @@ struct Model::Impl {
     void eg_y_end() {
         for (auto& b : eg_y) eg_finish(*b, false);
         eg_y.clear();
+    }
+    // (one conversation, bound - MAYA_DS4_EG_Y1: token y at pos, its look-back in ctoks)
+    void eg_y_start1(int y) {
+        eg_y_end();
+        if (!eg_y1_on() || pk.eg_layers <= 0 || eg_cache.capacity() == 0 || (int64_t) ctoks.size() != pos) return;
+        const size_t per = (size_t) ((pk.eg_ngram - 1) * pk.eg_heads) * (size_t) (pk.eg_hd + pk.eg_hd / 32);
+        eg_y_rows.resize((size_t) pk.eg_layers * per + 64);
+        const int64_t c0 = std::max<int64_t>(0, pos - (pk.eg_ngram - 1));
+        std::vector<int32_t> cts(ctoks.begin() + (std::ptrdiff_t) c0, ctoks.end());
+        cts.push_back(ctok(pos, y));
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            eg_y.emplace_back(new EgBatch());
+            eg_issue(pos, 1, li, eg_y_rows.data() + (size_t) li * per, *eg_y.back(), false, true, false, nullptr,
+                     cts.data(), c0);
+        }
     }
     void eg_y_start(const int* sv, const int* ys, int n) {
         eg_y_end();

@@ -126,6 +126,7 @@ struct Stats {
     int64_t eg_pf_rows = 0, eg_pf_hits = 0, eg_pf_reads = 0;   // the same accounting for the prompt prefetcher
     double eg_io_ms = 0.0;                            // the windows' Engram reads, issue to last done (mostly hidden)
     double eg_pf_io_ms = 0.0, eg_pf_wait_ms = 0.0;    // prefetch read span and worker wait, cumulative
+    double eg_crit_ms = 0.0;   // the windows' Engram waits that held the round up (each layer's least card wait)
     int64_t eg_cached = 0, eg_cache_cap = 0;          // the row cache's rows held, its capacity
     int64_t eg_cache_row_bytes = 0;                   // each cached row's payload bytes
     int64_t swaps = 0;                // experts the cache moved into VRAM
