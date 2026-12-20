@@ -343,6 +343,13 @@ full-model output against a cold recomputation.
 
 Unset `DS4_UNDO_LOG` to disable.
 
+**Fixed on 20 December 2026:** builds before this date kept undo records for only
+the last 128 tokens of a longer read. After such a read, an edited, replaced or
+repeated message started from partly outdated window rows: in our test the
+probability of an obvious word fell from 99.9% to 57-95%, and it is 100% again
+with the fix. If you use `DS4_UNDO_LOG`, rebuild from the current source, or unset
+it until you do. `tests/ds4_undo_ring_test.cu` covers it.
+
 ## Expert-cache warm-up and GPU-count measurements
 
 The expert swap cache learns which experts are being routed and moves frequently
