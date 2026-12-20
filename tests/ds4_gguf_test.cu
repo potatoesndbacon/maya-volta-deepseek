@@ -1591,6 +1591,170 @@ void test_persist(cudaStream_t s) {
     }
 }
 
+// --win-cap [reps]: MAYA_IQ_NE_CAP (upstream #1971) on DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS's expert type pairs (gate / up,
+// down; the layers of each) at TP4's shares of n_ff 2304 (768 and 512): windows of 1..12 rows, 6 picks a row, spread
+// over 48 experts, half of them the row before's, or every row the same six (an expert of T entries: more passes).
+// Capped at 4, the persistent grids, and both: each bit for bit the plain kernels' (outputs and h); then their times,
+// the four taken in turn.  Run with the live engine's switches (MAYA_DS4_IQ2_PACKED=1 MAYA_IQ_DN_PAIR=1
+// MAYA_DS4_DN_TP4=1) to time what it runs.
+void test_win_cap(cudaStream_t s, int reps) {
+    struct P {
+        int tg, td, layers;
+    };
+    namespace iq = gg::iq;
+    const P pairs[] = {{iq::kIQ2_S, iq::kIQ2_S, 5},     {iq::kIQ2_XXS, iq::kIQ2_S, 10}, {iq::kIQ1_S, iq::kIQ2_XS, 6},
+                       {iq::kIQ1_S, iq::kIQ2_XXS, 3},   {iq::kIQ2_S, iq::kIQ3_XXS, 10}, {iq::kIQ2_XXS, iq::kIQ3_XXS, 5},
+                       {iq::kIQ1_S, iq::kQ2_K, 1}};
+    const int D = 5120, k = 6, NX = 48, NC = 4;
+    const int cfg_cap[NC] = {0, 4, 0, 4}, cfg_pers[NC] = {0, 0, 1, 1};
+    const char* cfg_name[NC] = {"plain", "cap 4", "persist", "cap 4 + persist"};
+    cudaEvent_t ea, eb;
+    CU(cudaEventCreate(&ea));
+    CU(cudaEventCreate(&eb));
+    // tot[F index][T][cfg]: the layers' sum of a window's median time (us)
+    static double tot[2][13][NC];
+    std::memset(tot, 0, sizeof tot);
+    for (int fi = 0; fi < 2; ++fi) {
+        const int F = fi == 0 ? 768 : 512;
+        for (const P& pr : pairs) {
+            QExperts E = make_q(D, F, NX, pr.tg, pr.td);
+            int bad = 0, cases = 0;
+            for (int T = 1; T <= 12; ++T)
+                for (int mode = 0; mode < 3; ++mode) {
+                    std::mt19937 r2(1000 * T + mode);
+                    auto fr = [&](float a) { return std::uniform_real_distribution<float>(-a, a)(r2); };
+                    std::vector<int> pick((size_t) T * 8, -1);
+                    std::vector<float> pw((size_t) T * 8, 0.0f);
+                    std::vector<unsigned long long> pp((size_t) T * 8, 0ull);
+                    for (int t = 0; t < T; ++t) {
+                        std::vector<int> row;
+                        while ((int) row.size() < k) {
+                            int c;
+                            if (mode == 2 && t > 0) c = pick[row.size()];
+                            else if (mode == 1 && t > 0 && (r2() & 1)) c = pick[(t - 1) * 8 + (int) (r2() % k)];
+                            else c = (int) (r2() % NX);
+                            if (std::find(row.begin(), row.end(), c) == row.end()) row.push_back(c);
+                        }
+                        for (int i = 0; i < k; ++i) {
+                            pick[t * 8 + i] = row[i];
+                            pw[t * 8 + i] = 0.2f + 0.1f * fr(1.0f);
+                            pp[t * 8 + i] = (unsigned long long) (E.dev + (size_t) row[i] * E.blob);
+                        }
+                    }
+                    std::vector<unsigned long long> gptr;
+                    std::vector<int> gstart, gent;
+                    for (int x0 = 0; x0 < NX; ++x0) {
+                        std::vector<int> ents;
+                        for (int t = 0; t < T; ++t)
+                            for (int i = 0; i < k; ++i)
+                                if (pick[t * 8 + i] == x0) ents.push_back(t * 8 + i);
+                        if (ents.empty()) continue;
+                        gptr.push_back((unsigned long long) (E.dev + (size_t) x0 * E.blob));
+                        gstart.push_back((int) gent.size());
+                        for (int e : ents) gent.push_back(e);
+                    }
+                    gstart.push_back((int) gent.size());
+                    std::vector<float> x((size_t) T * D), sh((size_t) T * D);
+                    for (auto& v : x) v = fr(1.0f);
+                    for (auto& v : sh) v = fr(0.1f);
+                    std::vector<int> ng(1, (int) gptr.size()), cflag(T, 0);
+                    float *dx = dev(x), *dsh = dev(sh), *dpw = dev(pw);
+                    unsigned long long *dpp = dev(pp), *dgp = dev(gptr);
+                    int *dgs = dev(gstart), *dge = dev(gent), *dng = dev(ng), *dflag = dev(cflag);
+                    float* dcpu = dev(std::vector<float>((size_t) T * D, 0.0f));
+                    float* dwh = dev(std::vector<float>((size_t) T * 8 * F, 0.0f));
+                    float* dpart = dev(std::vector<float>((size_t) T * 8 * D, 0.0f));
+                    float* dwo = dev(std::vector<float>((size_t) T * D, 0.0f));
+                    x3::WinArgs w;
+                    w.grp_ptr = dgp;
+                    w.grp_start = dgs;
+                    w.grp_ent = dge;
+                    w.n_groups = dng;
+                    w.plan_ptr = dpp;
+                    w.plan_w = dpw;
+                    w.cpu_part = dcpu;
+                    w.cpu_stride = D;
+                    w.cpu_flag = dflag;
+                    w.x = dx;
+                    w.x_stride = D;
+                    w.h = dwh;
+                    w.part = dpart;
+                    w.sh_out = dsh;
+                    w.out = dwo;
+                    w.out_stride = D;
+                    w.lay = E.lay;
+                    w.T = T;
+                    w.k = k;
+                    w.n_embd = D;
+                    w.n_ff = F;
+                    w.limit = 10.0f;
+                    auto set = [&](int c) {
+                        gg::iq::set_ne_cap(cfg_cap[c]);
+                        gg::iq::set_persist(cfg_pers[c]);
+                    };
+                    std::vector<float> ref;
+                    for (int c = 0; c < NC; ++c) {
+                        set(c);
+                        CU(cudaMemsetAsync(dwo, 0, (size_t) T * D * 4, s));
+                        CU(cudaMemsetAsync(dwh, 0, (size_t) T * 8 * F * 4, s));
+                        if (!gg::win_experts(w, s)) ++g_fail;
+                        CU(cudaStreamSynchronize(s));
+                        std::vector<float> got = host(dwo, (size_t) T * D), h = host(dwh, (size_t) T * 8 * F);
+                        got.insert(got.end(), h.begin(), h.end());
+                        if (c == 0) ref = got;
+                        else {
+                            ++cases;
+                            if (!same_bits(ref, got)) {
+                                ++bad;
+                                std::printf("  FAIL %s/%s F %d T %d mode %d: %s differs from plain\n", tn(pr.tg), tn(pr.td), F,
+                                            T, mode, cfg_name[c]);
+                            }
+                        }
+                    }
+                    if (mode == 1 && reps > 0) {   // (the times: drafts' picks)
+                        std::vector<float> ms[NC];
+                        for (int rp = 0; rp < reps; ++rp)
+                            for (int c = 0; c < NC; ++c) {
+                                set(c);
+                                CU(gg::win_experts(w, s) ? cudaSuccess : cudaErrorUnknown);
+                                CU(cudaEventRecord(ea, s));
+                                for (int i = 0; i < 20; ++i) gg::win_experts(w, s);
+                                CU(cudaEventRecord(eb, s));
+                                CU(cudaEventSynchronize(eb));
+                                float m = 0;
+                                CU(cudaEventElapsedTime(&m, ea, eb));
+                                ms[c].push_back(m * 1000.0f / 20);
+                            }
+                        for (int c = 0; c < NC; ++c) {
+                            std::sort(ms[c].begin(), ms[c].end());
+                            tot[fi][T][c] += pr.layers * ms[c][ms[c].size() / 2];
+                        }
+                    }
+                    gg::iq::set_ne_cap(-1);
+                    gg::iq::set_persist(-1);
+                    cudaFree(dx), cudaFree(dsh), cudaFree(dpw), cudaFree(dpp), cudaFree(dgp), cudaFree(dgs), cudaFree(dge);
+                    cudaFree(dng), cudaFree(dflag), cudaFree(dcpu), cudaFree(dwh), cudaFree(dpart), cudaFree(dwo);
+                }
+            g_fail += bad;
+            std::printf("win cap %-8s/%-8s n_ff %3d  %s  (%d comparisons)\n", tn(pr.tg), tn(pr.td), F,
+                        bad ? "FAIL" : "ok    bit for bit the plain kernels'", cases);
+            cudaFree(E.dev);
+        }
+    }
+    if (reps <= 0) return;
+    for (int fi = 0; fi < 2; ++fi) {
+        std::printf("\nwindow experts, 40 layers, n_ff %d (us a round; vs plain)\n%4s", fi == 0 ? 768 : 512, "T");
+        for (int c = 0; c < NC; ++c) std::printf("  %20s", cfg_name[c]);
+        std::printf("\n");
+        for (int T = 1; T <= 12; ++T) {
+            std::printf("%4d", T);
+            for (int c = 0; c < NC; ++c)
+                std::printf("  %9.0f %+8.1f%%", tot[fi][T][c], 100.0 * (tot[fi][T][c] / tot[fi][T][0] - 1.0));
+            std::printf("\n");
+        }
+    }
+}
+
 // --devices: every GPU in this process - a low-bit layer's token experts, window and light sets on each one's default
 // stream (one handle on every device: the light sets' scratch and the tensor-core check are the device's own) and on a
 // stream of its own, bit for bit the same; and, between GPUs of one compute capability, the same as the first one's
@@ -3517,6 +3681,12 @@ int main(int argc, char** argv) {
         bench(s);
         bench_q(s);
         return 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--win-cap") == 0) {   // [reps, 7; 0: the bits alone]
+        test_win_cap(s, argc >= 3 ? std::atoi(argv[2]) : 7);
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench-q") == 0) {   // [a type name's part: those pairs' token experts]
         bench_q(s, argc >= 3 ? argv[2] : nullptr);

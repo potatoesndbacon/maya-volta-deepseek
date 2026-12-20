@@ -1815,8 +1815,25 @@ bool ne_exact() {
     static const bool on = !(std::getenv("MAYA_IQ_NE_EXACT") && std::getenv("MAYA_IQ_NE_EXACT")[0] == '0');
     return on && (bundle_mask & 4096u);
 }
+// MAYA_IQ_NE_CAP=<n> (DS4_IQ_NE_CAP; opt-in, 0 / unset off; upstream #1971): the window kernels take at most n of an
+// expert's entries a pass.  A window passes its row count as ne, so a 6-row draft took the 6-entry kernel and two chats'
+// rounds the 8- and 16-entry ones while most experts have one or two entries: their registers and occupancy for
+// nothing.  An expert of more entries than n takes more passes of the same block; each entry's sums in the same order:
+// the same bits.  set_ne_cap over it (tests); bundle bit 10 (paired tests).
+std::atomic<int> g_ne_cap_set{-1};
+static int ne_cap() {
+    static const int env = [] {
+        const char* v = std::getenv("MAYA_IQ_NE_CAP");
+        if (v == nullptr) v = std::getenv("DS4_IQ_NE_CAP");
+        return v == nullptr || v[0] == '\0' ? 0 : std::max(0, std::atoi(v));
+    }();
+    const int t = g_ne_cap_set.load(std::memory_order_relaxed);
+    if (t >= 0) return t;
+    return (bundle_mask & 1024u) ? env : 0;
+}
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+    if (const int c = ne_cap(); c > 0 && ne > c) ne = c;
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
     else if (ne == 2 && EPI == 0 && ne_exact()) launch_gu<T, 2, EPI>(a, grid, s);
     else if (ne == 3 && EPI == 0 && ne_exact()) launch_gu<T, 3, EPI>(a, grid, s);
@@ -1827,6 +1844,7 @@ void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+    if (const int c = ne_cap(); c > 0 && ne > c) ne = c;
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
     else if (ne == 2 && ne_exact()) launch_dn<T, 2>(a, grid, s);
     else if (ne == 3 && ne_exact()) launch_dn<T, 3>(a, grid, s);
@@ -2107,6 +2125,7 @@ bool persist_on() {
 #endif
 }
 void set_persist(int on) { g_persist_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, std::memory_order_relaxed); }
+void set_ne_cap(int n) { g_ne_cap_set.store(n < 0 ? -1 : n, std::memory_order_relaxed); }
 
 #if defined(STRATA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
 // Prompt expert sets through the existing GLM MMQ path (HIP, opt-in).

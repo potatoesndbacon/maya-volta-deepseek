@@ -178,5 +178,8 @@ bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* 
 /// set_persist(1 / 0): on / off for the calls after it, -1: the environment's again.
 bool persist_on();
 void set_persist(int on);
+/// MAYA_IQ_NE_CAP=<n>: the window kernels take at most n of an expert's entries a pass (0: off, the default); the same
+/// bits.  set_ne_cap(n): n for the calls after it, -1: the environment's again (tests).
+void set_ne_cap(int n);
 
 }  // namespace strata::ds4::gguf::iq
