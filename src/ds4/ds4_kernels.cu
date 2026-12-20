@@ -2989,6 +2989,7 @@ __device__ __forceinline__ void ext_row_to_ring(const uint16_t* __restrict__ src
         if ((e & 31) == 0) row[d + e / 32] = (uint8_t) (k + 127);
     }
 }
+constexpr int kRingLogRow = 2048;   // (ring_log_kernel: the most bytes of a ring's row)
 __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* __restrict__ ext,
                                                                uint8_t* __restrict__ ring, long long p0_arg, const int64_t* p0p, int n, int T,
                                                                int d, uint8_t* __restrict__ backup,
@@ -2998,6 +2999,44 @@ __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* _
     pdl_trigger();
     const int t = blockIdx.x;
     ext_row_to_ring(ext + (size_t) (n + t) * d, ring, p0, n, T, t, d, backup, log, log_h);
+}
+// (DS4_UNDO_LOG) the undo records of a run longer than the window (T > n), in a launch of its own before ext_to_ring writes
+// the ring: ext_row_to_ring skips the rows a later one of the run overwrites, and their records with them - but a rewind
+// takes a slot back from the record of the EARLIEST undone write (ring_undo_batch_kernel), a skipped row's.  Position
+// p0 + t replaces position p0 + t - n: the ring's own row as it is (t < n), else the run's row t - n (ext row t) in the
+// codes ext_row_to_ring would have written.  The log may be host-mapped: a row goes out in 16-byte units
+__global__ void __launch_bounds__(kThreads) ring_log_kernel(const uint16_t* __restrict__ ext, const uint8_t* __restrict__ ring,
+                                                            long long p0, int n, int t0, int d, uint8_t* __restrict__ log,
+                                                            int log_h) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = t0 + (int) blockIdx.x;
+    const size_t rb = kv_row_bytes(kKvFp8, d);
+    __shared__ __align__(16) uint8_t buf[kRingLogRow];
+    if (t < n) {
+        const uint8_t* row = ring + (size_t) ((p0 + t) % n) * rb;
+        for (size_t i = threadIdx.x; i < rb; i += blockDim.x) buf[i] = row[i];
+    } else {
+        const uint16_t* src = ext + (size_t) t * d;
+        for (size_t i = (size_t) d + threadIdx.x; i < rb; i += blockDim.x) buf[i] = 0;   // (the row's padding)
+        __syncthreads();
+        for (int e0 = 0; e0 < d; e0 += blockDim.x) {   // (as ext_row_to_ring)
+            const int e = e0 + (int) threadIdx.x;
+            const float v = e < d ? bf16f(src[e]) : 0.0f;
+            uint32_t a = __float_as_uint(v) & 0x7fffffffu;
+            for (int o = 16; o > 0; o >>= 1) a = max(a, (uint32_t) __shfl_xor_sync(0xffffffffu, a, o));
+            const int k = a == 0u ? 0 : (int) (a >> 23) - 135 + ((a & 0x7fffffu) > 0x600000u ? 1 : 0);
+            if (e >= d) continue;
+            buf[e] = (uint8_t) e4m3_code(v, k);
+            if ((e & 31) == 0) buf[d + e / 32] = (uint8_t) (k + 127);
+        }
+    }
+    __syncthreads();
+    uint8_t* dst = log + (size_t) ((p0 + t) % log_h) * rb;
+    if (rb % 16 == 0 && ((uintptr_t) log & 15) == 0)
+        for (size_t i = threadIdx.x; i < rb / 16; i += blockDim.x) ((uint4*) dst)[i] = ((const uint4*) buf)[i];
+    else
+        for (size_t i = threadIdx.x; i < rb; i += blockDim.x) dst[i] = buf[i];
 }
 // (DS4_KV_ONE) attn_core's ring_to_ext, the window's KV rows' finish and ext_to_ring in one launch: block r < n reads the
 // ring's row r into ext; r < T then finishes KV row r into ext row n + r and writes that row into the ring.
@@ -6017,6 +6056,15 @@ void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, i
     if (d % 32 != 0) {
         std::fprintf(stderr, "ds4 ext_to_ring: row of %d not covered\n", d);
         return;
+    }
+    if (log != nullptr && log_h > 0 && T > n && p0p == nullptr) {   // (a prompt's chunk: every row's record, not only the last n)
+        if (kv_row_bytes(kKvFp8, d) > (size_t) kRingLogRow) {
+            std::fprintf(stderr, "ds4 ext_to_ring: undo records of a row of %d not covered\n", d);
+            return;
+        }
+        const int t0 = std::max(0, T - log_h);
+        pdl_launch(ring_log_kernel, T - t0, kThreads, 0, s, ext, ring, (long long) p0, n, t0, d, log, log_h);
+        log = nullptr;
     }
     pdl_launch(ext_to_ring_kernel, T, kThreads, 0, s, ext, ring, (long long) p0, p0p, n, T, d, backup, log, log_h);
 }

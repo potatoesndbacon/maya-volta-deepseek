@@ -822,6 +822,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                        src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_multi_attn_test PRIVATE ${_strata_gpu_include_directories} include)
     target_link_libraries(ds4_multi_attn_test PRIVATE ${_strata_gpu_runtime_target})
+    # DS4_UNDO_LOG: a run written over the window ring with the undo records on, then a rewind: the ring as if only the
+    # kept rows had been written, for runs shorter and longer than the window (needs a GPU, no model; built by name)
+    add_executable(ds4_undo_ring_test EXCLUDE_FROM_ALL tests/ds4_undo_ring_test.cu src/ds4/ds4_kernels.cu
+                                       src/ds4/ds4_host_ar.cpp)
+    target_include_directories(ds4_undo_ring_test PRIVATE ${_strata_gpu_include_directories} include)
+    target_link_libraries(ds4_undo_ring_test PRIVATE ${_strata_gpu_runtime_target})
     # DS4_INDEX_TC: the indexer's scores on the tensor cores (RDNA 3: WMMAs) against the CUDA cores' kernel, and their
     # times (needs a GPU, no model; built by name, run with DS4_INDEX_TC=1 - on CUDA it is opt-in, on RDNA 3 the default)
     add_executable(ds4_index_score_tc EXCLUDE_FROM_ALL tests/ds4_index_score_tc.cu src/ds4/ds4_kernels.cu
