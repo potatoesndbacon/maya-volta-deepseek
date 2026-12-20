@@ -1288,6 +1288,7 @@ same. Not on a wave64 build (gfx908).
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_HC_FUSE` | off (0) | `1`: a decoded token's HC split and norm in one launch, the attention input rounded to int8 there; `2`: a verify window's rows too, and the FFN input rounded for the shared expert (the same bits, checked at load) |
+| `MAYA_DS4_HC_ONE` | off (0) | `1` (needs `MAYA_DS4_HC_FUSE=2` and `MAYA_DS4_TP4_POST=1`; four V100-class cards, rounds of 1-6 rows): each all-reduce also runs the HC mix and norm after it, and the split before it beside its exchange (the same bits; tried standalone, 40 to 23 us a half layer at one row) |
 | `MAYA_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `DS4_AHEAD` 1, the default) |
 
 ## DeepSeek: the router's weights in BF16

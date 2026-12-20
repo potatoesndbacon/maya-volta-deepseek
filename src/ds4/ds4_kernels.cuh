@@ -639,10 +639,30 @@ struct HcPost {
     int dim = 0, hc = 0;
     float* out = nullptr;
 };
+/// (DS4_HC_ONE) what allreduce's fused hc_post launch (four members, 1..kHcOneRows rows) also runs:
+///   split set  an earlier mix's hc_split, beside the exchange: its post / comb are hp's, so nothing read them before -
+///              run here it costs no time of its own.  Its mixes must not be next's
+///   fn set     the next hc_mix on hp->out (into next.mixes) and next's norm on it (hc_split_pre_norm's: next.x, q, qd;
+///              next.mix may be what split writes); next's own split is the caller's, for the next such launch
+/// The same bits as the separate launches.  flag: kHcOneFlags counters on the device, 0 at first; seq: above every
+/// earlier launch's with these flags; red: kHcOneRows * 32 floats on the device.
+constexpr int kHcOneRows = 6, kHcOneFlags = 32 * (1 + kHcOneRows + 1);
+struct HcOne {
+    const HcFuse* split = nullptr;
+    const float* fn = nullptr;
+    float mix_eps = 0.0f;
+    HcFuse next;
+    unsigned* flag = nullptr;
+    float* red = nullptr;
+    unsigned seq = 0;
+    bool done = false;   // out: the launch took it (else none of it ran)
+};
+/// split's hc_split alone, T rows (an allreduce that did not take it)
+void hc_split_late(const HcFuse& split, int T, cudaStream_t s);
 /// A group of two with pflags (DS4_AR2): ar2_kernel, the put and the sums in one pipelined launch
 /// Returns true only when the reduction also wrote hp->out, leaving x as scratch.
 bool allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
-               const HcPost* hp = nullptr);
+               const HcPost* hp = nullptr, HcOne* one = nullptr);
 #if defined(STRATA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;
 // Optional diagnostic written only by the first block to set the timeout bit.

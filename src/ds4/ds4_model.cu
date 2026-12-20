@@ -659,6 +659,14 @@ struct Dev {
     bool q_fin_on = false;
     int q_fin_n = 0;
     Finish q_fin;
+    // (DS4_HC_ONE) its flags and sums, the second mixes (a launch's split reads the ones before), the split left to the
+    // next all-reduce, and the layer whose attention mix and norm ran in the all-reduce before it (-1: none), its rows
+    unsigned* one_flag = nullptr;
+    float *one_red = nullptr, *mix2 = nullptr;
+    unsigned one_seq = 0;
+    bool one_split_on = false;
+    HcFuse one_split;
+    int one_next = -1, one_rows = 0;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     // (the Monitor's map: the prompt chunks' buffers, out of scratch; of the weights, the copies a group's members
@@ -1632,6 +1640,10 @@ struct Model::Impl {
     // DS4_HC_MSN=1 (with DS4_HC_FUSE=2): a decode window's hc_mix and hc_split_pre_norm - the attention's and the
     // FFN's, after their hc_post - in one launch each (hc_msn), the same bits (hc_msn_check compares them at load)
     bool hc_msn_on = false;
+    // DS4_HC_ONE=1 (with DS4_HC_FUSE=2 and MAYA_DS4_TP4_POST=1; four members, 1..kHcOneRows rows): each all-reduce of the
+    // trunk also runs the mix and the norm that follow it - the FFN's after the attention's, the next layer's attention's
+    // after the MoE's - and the split of the mixes before it, left till then (HcOne)
+    bool hc_one_on = false;
     bool x_early = false;    // DS4_X_EARLY=1: x into the request beside the router's dots
     bool kv_one = false;     // DS4_KV_ONE=1: attn_core's ring_to_ext, KV finish and ext_to_ring in one launch (kv_rows)
     bool fin_fold = false;   // DS4_FIN_FOLD=1: q's and the attention output's rotations in their neighbours' launches
@@ -4242,6 +4254,20 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a decode window's HC mix, split and norm in one launch, the attention's and the "
                                      "FFN's (DS4_HC_MSN)\n");
         }
+        if (const char* v = ds4_env("DS4_HC_ONE")) {   // (MAYA_DS4_HC_ONE)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_HC_ONE=") + v + ": 1 or 0";
+                return false;
+            }
+            hc_one_on = v[0] == '1';
+            if (hc_one_on && (!hc_fuse_win || hc_msn_on || g.hc != 4 || g.dim != 5120)) {
+                err = "DS4_HC_ONE=1 needs DS4_HC_FUSE=2, no DS4_HC_MSN, and four streams of 5120";
+                return false;
+            }
+            if (hc_one_on)
+                std::fprintf(stderr, "ds4: a decode window's all-reduces each run the HC mix and norm after them and the split "
+                                     "before them too, up to %d rows (DS4_HC_ONE)\n", kHcOneRows);
+        }
         if (const char* v = ds4_env("DS4_X_EARLY")) {
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_X_EARLY=") + v + ": 1 or 0";
@@ -4971,6 +4997,12 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
+            if (hc_one_on) {
+                if (!dalloc(d, d.one_flag, kHcOneFlags, err) || !dalloc(d, d.one_red, kHcOneRows * 32, err) ||
+                    !dalloc(d, d.mix2, W * 32, err))
+                    return false;
+                CK(cudaMemset(d.one_flag, 0, kHcOneFlags * sizeof(*d.one_flag)));
+            }
             if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hc_cnt, 2 * W, err) || !hmap(d.hand, bounce_bytes(), err) ||
                 !hmap(d.hand_flag, 32, err) || !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) ||
                 !dalloc(d, d.grp_ent, P, err) || !dalloc(d, d.n_groups, 4, err))
@@ -23769,6 +23801,11 @@ struct Model::Impl {
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
         }
+        // (DS4_HC_ONE: this layer's attention mix and norm went with the MoE's all-reduce before it, its split goes with
+        //  the next one; anything else pending is a window that failed)
+        const bool one_did = d.one_next == l.il && d.one_rows == T && d.one_split_on;
+        d.one_next = -1;
+        if (!one_did) d.one_split_on = false;
         // attention
         // (hc_side: hc_mix + hc_split on st2 beside the attention - the pre norm takes the lagged pre, a_post / a_comb /
         // a_pre are read from the attention's hc_post on, where st waits for them)
@@ -23786,6 +23823,7 @@ struct Model::Impl {
             ma_.cnt = d.hc_cnt;   // (hc_mix_split's st counters: unused with fuse)
             ma_.f = hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr);
             hc_msn(ma_, s, T);
+        } else if (one_did) {   // (DS4_HC_ONE)
         } else if (ms)
             hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hca_scale, l.hca_base, H,
                          g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, hcs);
@@ -23793,7 +23831,7 @@ struct Model::Impl {
             hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
         gg::PreQ8 xq8;
         if (fuse) {
-            if (!msn) hc_split_pre_norm(
+            if (!msn && !one_did) hc_split_pre_norm(
                 hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr), s, T);
             xq8.x = d.x;
             xq8.q = d.xq8;
@@ -23882,17 +23920,47 @@ struct Model::Impl {
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         // The exchange layout must agree on every member. The side stream and ablation
         // still require the materialized sum. These tests are common to the whole group.
-        auto reduce_post = [&](float* y, const float* post, const float* comb) -> bool {
+        // nx (DS4_HC_ONE): the layer whose mix and norm follow on this sum, its FFN's or its attention's
+        bool one_ran = false;   // (they went with it)
+        auto reduce_post = [&](float* y, const float* post, const float* comb, const Layer* nx, bool nx_ffn) -> bool {
             const HcPost hp{d.h, post, comb, D, H, d.h2};
             const bool can_post = nm == 4 && !hs && abl_on.empty();
-            if (nm > 1 && allreduce(y, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, can_post ? &hp : nullptr))
-                return true;
+            HcOne one;
+            one_ran = false;
+            const bool use = fuse && can_post && T <= kHcOneRows && d.one_flag != nullptr && dump_l == nullptr &&
+                             acc_dump == nullptr && (hc_one_on || d.one_split_on);
+            const HcFuse left = d.one_split;
+            const bool had = d.one_split_on;
+            d.one_split_on = false;
+            if (use) {
+                one.split = had ? &left : nullptr;
+                one.flag = d.one_flag;
+                one.red = d.one_red;
+                one.seq = ++d.one_seq;
+                if (nx != nullptr && hc_one_on) {
+                    one.fn = nx_ffn ? nx->hcf_fn : nx->hca_fn;
+                    one.mix_eps = g.eps;
+                    one.next = nx_ffn ? hc_args(*nx, true, d.mix2, d.h2, d.a_pre, d.x, d.xq8, d.xd8, d.f_pre, d.f_post,
+                                                d.f_comb, d.pre)
+                                      : hc_args(*nx, false, d.mix, d.h2, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post,
+                                                d.a_comb, nullptr);
+                }
+            }
+            const bool posted = nm > 1 && allreduce(y, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, can_post ? &hp : nullptr,
+                                                    use && (had || one.fn != nullptr) ? &one : nullptr);
+            if (one.done && one.fn != nullptr) {
+                d.one_split = one.next;
+                d.one_split_on = one_ran = true;
+            }
+            if (posted) return true;
+            if (had) hc_split_late(left, T, s);   // (an all-reduce of another shape: the split it was left to)
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, y, T, wp, s);
             hc_post(y, d.h, post, comb, D, H, T, d.h2, s);
             return true;
         };
-        if (!reduce_post(d.ao, d.a_post, d.a_comb)) return false;
+        if (!reduce_post(d.ao, d.a_post, d.a_comb, &l, true)) return false;
+        const bool one_ffn = one_ran;
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);
@@ -23911,12 +23979,13 @@ struct Model::Impl {
             ma_.f = hc_args(l, true, d.mix, d.h, d.a_pre, d.x, hc_fuse_win ? d.xq8 : nullptr,
                             hc_fuse_win ? d.xd8 : nullptr, d.f_pre, d.f_post, d.f_comb, d.pre);
             hc_msn(ma_, s, T);
+        } else if (one_ffn) {   // (DS4_HC_ONE: with the attention's all-reduce)
         } else if (ms)
             hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hcf_scale, l.hcf_base, H,
                          g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, hcs);
         else
             hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
-        if (msn) {   // (above)
+        if (msn || one_ffn) {   // (above)
         } else if (fuse)   // (d.pre's copy of f_pre now: nothing here reads d.pre before the layer's end)
             hc_split_pre_norm(
                 hc_args(l, true, d.mix, d.h, d.a_pre, d.x, hc_fuse_win ? d.xq8 : nullptr, hc_fuse_win ? d.xd8 : nullptr,
@@ -24144,7 +24213,17 @@ struct Model::Impl {
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
-            if (!reduce_post(d.moe_out, d.f_post, d.f_comb)) return false;
+            // (the next layer's attention follows at once: the same group's, no Engram gate on the streams between)
+            const Layer* nx = nullptr;
+            if (!l.mtp && l.il + 1 < g.nl && dump_h == nullptr) {
+                Layer& N0 = L[(size_t) l.il + 1];
+                if (N0.grp == L0.grp && N0.nm == nm && N0.eg < 0 && member(N0, mi).dev == l.dev) nx = &member(N0, mi);
+            }
+            if (!reduce_post(d.moe_out, d.f_post, d.f_comb, nx, false)) return false;
+            if (one_ran) {
+                d.one_next = l.il + 1;
+                d.one_rows = T;
+            }
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
