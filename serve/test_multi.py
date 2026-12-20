@@ -341,7 +341,7 @@ class ACancelDuringAQuietRead(unittest.TestCase):
         self.path = Path(tempfile.mkdtemp()) / "quiet-read-engine.py"
         self.path.write_text(QUIET_READ_ENGINE)
         self.path.chmod(0o755)
-        self.engine = StrataEngine(script_exe(self.path), [])
+        self.engine = StrataEngine(str(self.path), [])
 
     def tearDown(self):
         self.srv.REQUEST_QUIET_S = self.old

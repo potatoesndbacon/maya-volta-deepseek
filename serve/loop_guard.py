@@ -560,19 +560,20 @@ def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     calls, rounds = _tool_history(messages)
     if calls and messages[-1].get("role") == "tool":
         times = _times(calls[-TOOL_WINDOW:], calls[-1])
-        if times >= TOOL_REPS:
-            return ToolRepeat(str(calls[-1][0]), times)
-        times = _cycle(calls)[0]                # (a round of more than TOOL_WINDOW calls, repeated whole)
-        if times >= TOOL_REPS:
-            return ToolRepeat(str(calls[-1][0]), times)
+        if times < TOOL_REPS:
+            times = _cycle(calls)[0]            # (a round of more than TOOL_WINDOW calls, repeated whole)
+        rep = ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
+        batch = _batch(rounds)                  # (stuck calls inside a round, even when its last call keeps changing)
+        if batch:
+            best_key, best_times = max(reversed(batch), key=lambda item: item[1])
+            if rep is None or best_times > rep.times:
+                rep = ToolRepeat(str(best_key[0]), best_times)
+        if rep is not None:
+            return rep
         if "sleep" not in calls[-1][1]:     # a near repeat (only small changes in the arguments): see near()
             run = _near_run(calls, calls[-1])      # (all of it: the notes go on turning past TOOL_WINDOW)
             if run >= TOOL_REPS:
                 return ToolRepeat(str(calls[-1][0]), run, _diff(calls[-2][1], calls[-1][1])[1] or "(none)")
-        batch = _batch(rounds)                  # (stuck calls inside a round whose last call keeps changing)
-        if batch:
-            best_key, best_times = max(reversed(batch), key=lambda item: item[1])
-            return ToolRepeat(str(best_key[0]), best_times)
     # (8T.4) the same call again and again over the conversation, whatever its results said and wherever the user's
     # own turns fall: a meta-tool whose error text changes never matches on the result, and one that a client wraps in
     # a user message resets the windowed count above.  Only consulted while the model is still in the tool loop (the

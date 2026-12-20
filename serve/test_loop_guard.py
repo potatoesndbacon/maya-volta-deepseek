@@ -841,6 +841,12 @@ class MultiToolBatch(unittest.TestCase):
     """#1777: a repeated batch of width >= 2 calls in one assistant turn (even when width * TOOL_BLOCK > TOOL_WINDOW
     or when one call's result varies while another stays stuck) gets the same note-then-block progression."""
 
+    def setUp(self):   # (the batch rule by itself: this fork's whole-conversation counts would name these calls first)
+        for k in ("TOOL_REPS_ANY", "TOOL_BLOCK_ANY"):
+            p = mock.patch.object(LG, k, 10 ** 6)
+            p.start()
+            self.addCleanup(p.stop)
+
     @staticmethod
     def batch_messages(rounds, user="Inspect the project."):
         from serve.frontend import openai_to_messages
