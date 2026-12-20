@@ -18698,6 +18698,91 @@ struct Model::Impl {
         st.drafts_rounds += n;
         return ok;
     }
+    // MAYA_DS4_DRAFT_MULTI_PAR=1 (off by default): draft_multi_()'s pass launched as draft_par() launches one conversation's -
+    // each member's kernels, the split blocks, the head's rows, every conversation's markov steps and the lead's
+    // confidences, from its own thread start to end, instead of all but the blocks from one thread member by member.  The
+    // same kernels on each member in the same order, the same flags
+    static bool draft_multi_par_on() {
+        static const bool on = [] { const char* e = ds4_env("DS4_DRAFT_MULTI_PAR"); return e != nullptr && std::atoi(e) != 0; }();
+        return on;
+    }
+    bool draft_multi_par(const int* ys, int n, const WinPlan& dp, std::vector<std::vector<int>>& out,
+                         std::vector<std::vector<float>>& conf, std::string& err) {
+        const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T, W = T + 1;
+        const std::vector<int>& hg = groups[(size_t) devs[(size_t) head_dev].grp].mem;
+        const int nm = (int) hg.size();
+        const unsigned xsq = ++d_xseq, seq = ++mk_seq;
+        Dev& dl = devs[(size_t) head_dev];
+        const auto run = [&](int m, std::string& err) -> bool {
+            Dev& e = devs[(size_t) hg[(size_t) m]];
+            cudaSetDevice(e.id);
+            CK(cudaMemcpyAsync(e.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, e.st));
+            embed(e.emb_rows, NR, e.h, D, H, e.st);
+            init_pre(e.pre, NR, e.st);
+            for (int i = 0; i < g.n_mtp; ++i)
+                if (!layer(L[(size_t) (g.nl + i)], m, 0, NR, dp, err)) return false;
+            Xfer x;
+            x.n = 1;
+            x.bytes[0] = (size_t) NR * D * 4;
+            if (m == 0) {
+                hc_pre_norm(e.h, e.pre, nullptr, D, H, NR, g.eps, e.x, e.st);
+                x.src[0] = e.x;
+                x.dst[0] = e.dhand + dhand_x();
+                xfer_put(x, e.dhand_flag, xsq, e.xcnt, e.st);
+                CK(cudaMemcpyAsync(e.ao, e.x, (size_t) NR * D * 4, cudaMemcpyDeviceToDevice, e.st));
+            } else {
+                x.src[0] = dl.dhand + dhand_x();
+                x.dst[0] = e.ao;
+                xfer_get(x, dl.dhand_flag, xsq, e.st);
+            }
+            Finish fn;
+            fn.w = e.d_norm;
+            fn.eps = g.eps;
+            finish(e.ao, NR, D, D, fn, e.st);
+            if (!head_share(e, m, e.ao, NR, err, false)) return false;
+            for (int c = 0; c < n; ++c) {   // (its tokens at mk_ints + c * W, its y first; its rows c * T ..)
+                int* ints = e.mk_ints + (size_t) c * W;
+                CK(cudaMemcpyAsync(ints, ys + c, 4, cudaMemcpyHostToDevice, e.st));
+                CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
+                for (int i = 0; i < T; ++i) {
+                    const size_t r = (size_t) (c * T + i);
+                    float* row = m == 0 ? e.logits + r * V : e.logits_part + r * e.mk_vn;
+                    if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
+                    else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
+                    argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + (r * nm + m) * 4, seq, e.st);
+                    markov_pick(mk_slots + r * nm * 4, nm, seq, ints + i + 1, h_mk_embed, e.mk_erow, R, e.st);
+                }
+            }
+            if (m == 0) {
+                for (int c = 0; c < n; ++c)
+                    confidence(e.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R,
+                               d_confv + (size_t) c * T, e.st);
+                CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, e.st));
+                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, e.st));
+            }
+            return true;
+        };
+        std::vector<std::string> errs((size_t) nm);
+        for (int m = 0; m < nm; ++m)
+            workers[(size_t) hg[(size_t) m]]->submit([&run, &errs, m] {
+                std::string e;
+                if (!run(m, e)) errs[(size_t) m] = e.empty() ? "a DSpark block's member failed" : e;
+            });
+        for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
+        for (const std::string& e : errs)
+            if (!e.empty()) {
+                err = e;
+                return false;
+            }
+        cudaSetDevice(dl.id);
+        CK(cudaStreamSynchronize(dl.st));
+        for (int c = 0; c < n; ++c)
+            for (int i = 0; i < T; ++i) {
+                out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
+                conf[(size_t) c].push_back(h_w[(size_t) c * T + i]);
+            }
+        return true;
+    }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
@@ -18714,9 +18799,12 @@ struct Model::Impl {
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
-        CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
-        embed(d.emb_rows, NR, d.h, D, H, d.st);
-        init_pre(d.pre, NR, d.st);
+        const bool threads = draft_multi_par_on() && draft_par_ok();   // (every member's launches below from its own thread)
+        if (!threads) {
+            CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
+            embed(d.emb_rows, NR, d.h, D, H, d.st);
+            init_pre(d.pre, NR, d.st);
+        }
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
         miss_room(g.n_mtp);
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
@@ -18727,6 +18815,7 @@ struct Model::Impl {
             if ((dp.no_lane[il] = miss_covers(L[(size_t) il], NR))) miss_last = seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
+        if (threads) return draft_multi_par(ys, n, dp, out, conf, err);
         int cur = d_dev;   // the device the blocks' rows are on
         // (MAYA_DS4_DRAFT_TP: draft_()'s split blocks, the n conversations' rows in one window - every member the rows,
         //  each member's worker its share of every block; can_draft_multi asked for the workers)
