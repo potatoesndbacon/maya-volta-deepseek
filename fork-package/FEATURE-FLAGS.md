@@ -28,6 +28,10 @@ A "round" is one pass that checks drafts and writes the next tokens; its "rows" 
 | `MAYA_DS4_UNB_FAST` | The Unbound adapter's correction of edited experts' outputs loads its values before summing, instead of waiting on each load in turn. The same bits. About 10 us -> 6 us a launch, roughly 0.7% a round with one conversation (estimate). Per-request bit 8. Engine test, 20 December, with `MAYA_IQ_NE_CAP=4`, `MAYA_DS4_EG_Y1=1` and `DS4_DRAFT_MULTI_PAR=1` (all four on against off, paired): a round -1.4% +- 0.6 with one conversation, -2.0% +- 0.9 with two (-6.3% at 7 or more rows). | `0` | unset |
 | `MAYA_DS4_EG_Y1` | One conversation: its next token's Engram rows are read while its drafts are made, as two conversations' already are. Estimated under 1%. | - | unset |
 | `DS4_DRAFT_MULTI_PAR` | Two or more conversations' drafts launched by a thread a card. The same drafts; -0.7% a round (19 December). | - | unset |
+| `MAYA_LAB_TP3_ROWS`, `MAYA_LAB_TILE` | Three cards: decode sums of up to n rows (1-6) in a three-member one-exchange form with the step after it; `TILE=1` in tiles of one row. Contributed by stas-dok. | `0`, `0` | unset |
+| `MAYA_LAB_EXTRA_MB` | Three cards: GPU 0 keeps VRAM copies of its slices of the hottest CPU-lane experts, up to this many MiB, read instead of pinned RAM. Contributed by stas-dok. | `0` | unset |
+| `MAYA_LAB_X4` | Three cards: the expert cache favours experts missed again (`1`), and adds a predicted next miss (`2`). Contributed by stas-dok. | `0` | unset |
+| `MAYA_LAB_COUNTERS`, `MAYA_LAB_IDS` | Logging: cache counters every 16 ticks; every written token's ID (keep `MAYA_LAB_IDS` unset on shared services: set to anything, even `0`, it logs). Contributed by stas-dok. | unset | unset |
 | `DS4_SKIP_CTL` | Tests: a file whose first five bytes switch parts of prompt reading and writing from run to run (waiting for the routing, copy order, `DS4_DOWN_ZC`, `DS4_DOWN_2D`, `MAYA_DS4_EG_Y1`), to compare them inside one process. | unset | unset |
 
 ## Added 9-14 December 2026

@@ -1,36 +1,3 @@
-# Maya Volta for three Tesla V100 PCIe cards
-
-Experimental downstream snapshot of [maya-volta-deepseek](https://github.com/potatoesndbacon/maya-volta-deepseek) for DeepSeek V4.1 Flash 1214. The changes are already in the source. The inherited production patch and benchmark tables below describe upstream.
-
-This build targets three 32 GiB cards with an x4 link on rank 0 and x16 links on ranks 1 and 2. It adds a small-row TP3 reduction path, independent tiles, optional rank-0 caching of local expert slices and experimental expert prediction. Prediction is disabled in the example. The local cache requires spare memory and an appropriate expert heat profile.
-
-### Build the engine
-
-Use the upstream build prerequisites, CUDA 12.8 and an existing compatible llama.cpp source checkout. Set LLAMA_CPP_DIR to its root. The reference dependency revision was 3cf03257f219afbe7334045ff7c6a06ac68c627d.
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON -DSTRATA_GGML_DIR="$LLAMA_CPP_DIR"
-cmake --build build --target maya-ds4 -j6
-```
-
-### Runtime overrides
-
-Use these settings with a compatible TP3 launcher. Order devices so the narrow link is first. These are overrides only. The reference deployment used Maya-S, Q6_K Engram, DSpark confidence 0.7 and one slot. The 13000 MiB pool is hardware-specific. Start with zero if memory headroom is unknown.
-
-```sh
-export DS4_TP_GGUF_UNEVEN=1 DS4_TP_UNEVEN_HEADS=1 DS4_TP_SHARES=1,4,4
-export MAYA_LAB_TP3_ROWS=2 MAYA_LAB_TILE=1
-export MAYA_LAB_X4=0 MAYA_LAB_EXTRA_MB=13000
-export MAYA_DS4_SPEC_RELAX=0
-unset MAYA_LAB_IDS MAYA_LAB_COUNTERS
-```
-
-Keep MAYA_LAB_IDS unset on shared services. Its presence enables token ID logging even when set to zero. Model files, heat profiles and deployment secrets are excluded. The live build reused existing objects. A clean build from this public snapshot has not yet been qualified.
-
----
-
-## Inherited upstream notes
-
 # This fork serves as a one-off checkpoint of kernel optimizations and other changes to improve V100 performance with Deepseek V4.1 Flash 1214 that I wanted to share, I do not intend to maintain this.
 ## It is EXTREMELY important to contribute or PR to upstream if you want to extend on optimizations or want to push some ideas up to upstream.
 
@@ -272,6 +239,37 @@ with most experts in system RAM:
 | That chat's longest pause (median / worst of 5) | 2.6 / 4.2 s | 3.8 / 6.0 s |
 
 The decode gap is about the size of the variation between separate runs. Use 1024 if steady output beside long prompts matters more.
+
+## Three V100 PCIe cards: asymmetric TP3 and local expert slices (contributed, 19 December 2026)
+
+Contributed by [stas-dok](https://github.com/stas-dok) (commit `2751ce92`) for DeepSeek V4.1 Flash 1214. Everything below is off unless its settings are given; the four-card setup above is unchanged. It was measured on the contributor's three cards, not on the four-V100S machine.
+
+This build targets three 32 GiB cards with an x4 link on rank 0 and x16 links on ranks 1 and 2. It adds a small-row TP3 reduction path, independent tiles, optional rank-0 caching of local expert slices and experimental expert prediction. Prediction is disabled in the example. The local cache requires spare memory and an appropriate expert heat profile.
+
+### Build
+
+Use the upstream build prerequisites, CUDA 12.8 and an existing compatible llama.cpp source checkout. Set LLAMA_CPP_DIR to its root. The reference dependency revision was 3cf03257f219afbe7334045ff7c6a06ac68c627d.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON -DSTRATA_GGML_DIR="$LLAMA_CPP_DIR"
+cmake --build build --target maya-ds4 -j6
+```
+
+### Settings
+
+Use these settings with a compatible TP3 launcher. Order devices so the narrow link is first. These are overrides only. The reference deployment used Maya-S, Q6_K Engram, DSpark confidence 0.7 and one slot. The 13000 MiB pool is hardware-specific. Start with zero if memory headroom is unknown.
+
+```sh
+export DS4_TP_GGUF_UNEVEN=1 DS4_TP_UNEVEN_HEADS=1 DS4_TP_SHARES=1,4,4
+export MAYA_LAB_TP3_ROWS=2 MAYA_LAB_TILE=1
+export MAYA_LAB_X4=0 MAYA_LAB_EXTRA_MB=13000
+export MAYA_DS4_SPEC_RELAX=0
+unset MAYA_LAB_IDS MAYA_LAB_COUNTERS
+```
+
+Keep MAYA_LAB_IDS unset on shared services. Its presence enables token ID logging even when set to zero. Model files, heat profiles and deployment secrets are excluded. The live build reused existing objects. A clean build from this public snapshot has not yet been qualified.
+
+The `MAYA_LAB_*` settings are described in [`docs/SETTINGS.md`](docs/SETTINGS.md) and [`fork-package/FEATURE-FLAGS.md`](fork-package/FEATURE-FLAGS.md).
 
 ## Context-length performance snapshot
 

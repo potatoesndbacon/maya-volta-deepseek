@@ -1242,6 +1242,12 @@ other types, MiniMax's kernels and AMD (HIP) are unchanged.
 | `MAYA_DS4_EG_Y1` | off (0) | `1`: one conversation's next token's Engram rows (both tables) asked for into the row cache as its drafting begins, as two or more conversations' already are (`DS4_EG_Y`); the window then finds them cached. The 20 December study put the exposed Engram wait under ~1% of a round. A test's `DS4_SKIP_CTL` file's fifth byte (`0` / `1`) sets it for each run. |
 | `DS4_DRAFT_MULTI_PAR` | off (0) | `1`: two or more conversations' drafter pass launched by a thread a card, as one conversation's is. The same drafts and confidences bit for bit (150 of 150 passes); 19 December: CPU launching 3.64 -> 2.02 ms, a round -0.7% +- 0.6. |
 | `eg_crit_ms` (STAT lines) | - | Not a setting: each STAT line's Engram wait per token that held the round up - each Engram layer's smallest wait among the cards (the last card there waits least, and the layer's sums wait for it). `engram_ms` sums the waits of every card. |
+| `MAYA_LAB_TP3_ROWS` | off (0) | Three members (`--tp 3`): `1`-`6`, decode sums of up to this many rows take a three-member form of the one-exchange FP16 sum with the hyper-connection step after it (as `MAYA_DS4_TP4_POST` for four). Needs bundle bits 11 and 24. Contributed (stas-dok). |
+| `MAYA_LAB_TILE` | off (0) | `1`, with `MAYA_LAB_TP3_ROWS`: those sums in independent tiles of one row, five blocks a row. Contributed (stas-dok). |
+| `MAYA_LAB_EXTRA_MB` | 0 | Three members with `DS4_GPU_MISS` on: GPU 0 keeps copies of its own slices of the hottest CPU-lane experts (by the expert profile's heat) in up to this many MiB of VRAM, leaving 896 MiB free; its missed picks of those read the copy instead of pinned RAM. The log says `ASYM GPU0 kept n of m slices`. Contributed (stas-dok). |
+| `MAYA_LAB_X4` | 0 | Three members: `1`, the expert cache's swap-in choice favours experts missed again in a new window (+2 to their heat) or more than once in this one (+1); `2`, also adds a predicted next missed expert, learned from consecutive windows, to the candidates. Contributed (stas-dok). |
+| `MAYA_LAB_COUNTERS` | unset | Set (any value): every 16 cache ticks, `ASYM hits` (picks served by `MAYA_LAB_EXTRA_MB`'s copies) and `X4STAT` counters on stderr. Contributed (stas-dok). |
+| `MAYA_LAB_IDS` | unset | Set (any value, even `0`): each written token's ID to stderr as `LABID <request> <token>`, so the conversation's tokens are in the log. Keep unset on shared services. Contributed (stas-dok). |
 
 ## DeepSeek: IQ4_NL experts
 
