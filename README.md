@@ -398,7 +398,9 @@ they do not measure the cold-start ramp at those GPU counts.
 
 ### Three and two cards at 32K (21 December 2026)
 
-Since stas-dok's uneven attention-head split (`DS4_TP_UNEVEN_HEADS=1`, see the three-card section above), TP3 loads.
+TP3 loads with the engine's existing `DS4_TP_UNEVEN_HEADS=1` (since v1.1.54, experimental): the experts split over all
+three cards (768 values each), the 64 attention heads over two of them. Set `--tp 3` (or `tp: 3` in the model's settings)
+and that variable; without it the engine falls back to two-way tensor parallel and gives the third card its own layers.
 Measured on the four-V100S machine (150 W each) with two or three of its cards, main `f75f07d4`, the recorded
 settings except `--tp` and `--max-context 65536`, 1214 UD-IQ2_XXS with Unbound. The recorded-numbers method: a
 32,768-token prompt, 512 tokens written greedily, three samples a case after a warm-up pass.
