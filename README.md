@@ -381,21 +381,6 @@ probability of an obvious word fell from 99.9% to 57-95%, and it is 100% again
 with the fix. If you use `DS4_UNDO_LOG`, rebuild from the current source, or unset
 it until you do. `tests/ds4_undo_ring_test.cu` covers it.
 
-## Expert-cache warm-up and GPU-count measurements
-
-The expert swap cache learns which experts are being routed and moves frequently
-used experts into VRAM. The ramp is very aggressive at the patched settings, though does not thrash the cache.
-
-| GPUs and layout | Prose decode | Code decode | Prefill at 20K / 80K |
-|---|---:|---:|---:|
-| 4, TP4 | 66.1 tok/s | 98.1 tok/s | 1,282 / 1,294 tok/s |
-| 3, PP3xTP1 | 44.5 tok/s | 67.7 tok/s | 720 / 719 tok/s |
-| 2, TP2 | 39.0 tok/s | 46.7 tok/s | Not measured |
-
-For this model, the three-GPU result uses pipeline parallelism; TP3 did not
-load successfully at the time. The two- and three-GPU throughput figures are warmed runs;
-they do not measure the cold-start ramp at those GPU counts.
-
 ### Three and two cards at 32K (21 December 2026)
 
 TP3 loads with the engine's existing `DS4_TP_UNEVEN_HEADS=1` (since v1.1.54, experimental): the experts split over all
