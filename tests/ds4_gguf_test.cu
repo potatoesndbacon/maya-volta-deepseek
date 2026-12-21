@@ -1595,7 +1595,11 @@ void test_persist(cudaStream_t s) {
 // thread's values loaded first, bit for bit the plain loop's (rows of 5120 and of other sizes, picks off the device,
 // inputs of mixed scale), then the time of a launch each way
 void test_unb_fast(cudaStream_t s) {
+#ifdef _WIN32
+    _putenv_s("MAYA_DS4_UNB_FAST", "1");
+#else
     setenv("MAYA_DS4_UNB_FAST", "1", 1);
+#endif
     const unsigned keep = gg::iq::bundle_mask;
     std::mt19937 r2(31);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -1679,6 +1683,47 @@ void test_unb_fast(cudaStream_t s) {
             cudaFree(dr), cudaFree(dp);
         }
         cudaFree(dB);
+    }
+    {   // a prompt chunk's grid (1024 rows x 6 picks, a third edited): each way at full width - the plain kernel must
+        // keep its own registers (a kernel holding both forms ran at a quarter of the blocks an SM, 32-46% slower here)
+        const int D = 5120, T = 1024;
+        std::vector<float> B(3 * (size_t) D);
+        for (auto& x : B) x = nd(r2) * 0.014f;
+        std::vector<int> ridx((size_t) T * 8, -1);
+        std::vector<unsigned long long> plan((size_t) T * 8, 0ull);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < K; ++i) ridx[t * 8 + i] = (int) (r2() % NEXP), plan[t * 8 + i] = 1ull;
+        float* dB = dev(B);
+        int* dr = dev(ridx);
+        unsigned long long* dp = dev(plan);
+        float* dy = nullptr;
+        CU(cudaMalloc(&dy, (size_t) T * 8 * D * sizeof(float)));
+        CU(cudaMemset(dy, 0, (size_t) T * 8 * D * sizeof(float)));
+        gg::UnbMap m;
+        m.ridx = dr;
+        m.slot = dslot;
+        m.n_exp = NEXP;
+        m.plan = dp;
+        m.k = K;
+        const float sc[3] = {0.93f, 0.71f, 0.45f};
+        float us[2];
+        for (int f = 0; f < 2; ++f) {
+            gg::iq::bundle_mask = f ? (keep | 256u) : (keep & ~256u);
+            std::vector<float> v;
+            for (int rep = 0; rep < 5; ++rep) {
+                CU(cudaEventRecord(ea, s));
+                for (int i = 0; i < 20; ++i) gg::unb_project_picks(dy, (size_t) D, T, m, dB, sc, D, s);
+                CU(cudaEventRecord(eb, s));
+                CU(cudaEventSynchronize(eb));
+                float ms = 0;
+                CU(cudaEventElapsedTime(&ms, ea, eb));
+                v.push_back(ms * 1000.0f / 20);
+            }
+            std::sort(v.begin(), v.end());
+            us[f] = v[2];
+        }
+        std::printf("unb_project_picks D 5120 T 1024 (a prompt chunk's grid): %.1f us plain, %.1f loaded first\n", us[0], us[1]);
+        cudaFree(dy), cudaFree(dB), cudaFree(dr), cudaFree(dp);
     }
     gg::iq::bundle_mask = keep;
     g_fail += bad;

@@ -2386,9 +2386,18 @@ __device__ void unb_project_ld(float* __restrict__ y, const float* __restrict__ 
         y[threadIdx.x + i * 256] = x;
     }
 }
-__device__ __forceinline__ void unb_project_any(float* y, const float* B, float s0, float s1, float s2, int dim, bool fast) {
-    if (fast && dim == 20 * 256 && blockDim.x == 256) unb_project_ld<20>(y, B, s0, s1, s2, dim);
-    else unb_project(y, B, s0, s1, s2, dim);
+// (FAST: a kernel of its own - unb_project_ld's 80 values a thread take ~110 registers, and a kernel has one count for
+//  all its branches: the plain loop compiled beside it ran at a quarter of its blocks an SM, 32-46% slower on a prompt's
+//  thousands of blocks.  Plain: unb_project alone, ~24 registers, as before MAYA_DS4_UNB_FAST)
+template <bool FAST>
+__device__ __forceinline__ void unb_project_any(float* y, const float* B, float s0, float s1, float s2, int dim) {
+    if constexpr (FAST) {
+        if (dim == 20 * 256 && blockDim.x == 256) {
+            unb_project_ld<20>(y, B, s0, s1, s2, dim);
+            return;
+        }
+    }
+    unb_project(y, B, s0, s1, s2, dim);
 }
 static bool unb_fast() {
     static const bool on = [] {
@@ -2410,12 +2419,13 @@ __device__ __forceinline__ int unb_row(const UnbMap& m, int t, int i, int& sl) {
     if (m.plan != nullptr && m.plan[e] == 0ull) return -1;
     return e;
 }
+template <bool FAST>
 __global__ void __launch_bounds__(256) unb_project_picks_kernel(float* y, size_t ld, const UnbMap m, const float* B,
-                                                                float s0, float s1, float s2, int dim, bool fast) {
+                                                                float s0, float s1, float s2, int dim) {
     int sl;
     const int r = unb_row(m, blockIdx.y, blockIdx.x, sl);
     if (r < 0) return;
-    unb_project_any(y + (size_t) r * ld, B, s0, s1, s2, dim, fast);
+    unb_project_any<FAST>(y + (size_t) r * ld, B, s0, s1, s2, dim);
 }
 template <typename V>
 __device__ __forceinline__ void unb_mul(V& x, float d) { x *= d; }
@@ -2433,9 +2443,10 @@ __global__ void __launch_bounds__(256) unb_scale_picks_kernel(V* h, size_t ld, c
     const float* dr = d + (size_t) sl * dld;
     for (int c = threadIdx.x; c < n; c += blockDim.x) unb_mul(row[c], dr[c]);
 }
+template <bool FAST>
 __global__ void __launch_bounds__(256) unb_project_rows_kernel(float* y, size_t ld, const float* B, float s0, float s1,
-                                                               float s2, int dim, bool fast) {
-    unb_project_any(y + (size_t) blockIdx.x * ld, B, s0, s1, s2, dim, fast);
+                                                               float s2, int dim) {
+    unb_project_any<FAST>(y + (size_t) blockIdx.x * ld, B, s0, s1, s2, dim);
 }
 template <typename V>
 __global__ void __launch_bounds__(256) unb_scale_cols_kernel(V* x, size_t ld, const float* d, int n) {
@@ -2477,7 +2488,9 @@ __global__ void __launch_bounds__(256) unb_lora_u_kernel(float* y, size_t ldy, c
 void unb_project_picks(float* y, size_t ld, int T, const UnbMap& m, const float* B, const float s[3], int dim,
                        cudaStream_t st) {
     if (T <= 0 || m.k <= 0) return;
-    unb_project_picks_kernel<<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(y, ld, m, B, s[0], s[1], s[2], dim, unb_fast());
+    const dim3 grid((unsigned) m.k, (unsigned) T);
+    if (unb_fast()) unb_project_picks_kernel<true><<<grid, 256, 0, st>>>(y, ld, m, B, s[0], s[1], s[2], dim);
+    else unb_project_picks_kernel<false><<<grid, 256, 0, st>>>(y, ld, m, B, s[0], s[1], s[2], dim);
 }
 void unb_scale_picks(float* h, size_t ld, int T, const UnbMap& m, const float* d, size_t dld, int n, cudaStream_t st) {
     if (T <= 0 || m.k <= 0 || d == nullptr) return;
@@ -2489,7 +2502,8 @@ void unb_scale_picks_f16(uint16_t* h, size_t ld, int T, const UnbMap& m, const f
     unb_scale_picks_kernel<uint16_t><<<dim3((unsigned) m.k, (unsigned) T), 256, 0, st>>>(h, ld, m, d, dld, n);
 }
 void unb_project_rows(float* y, size_t ld, int T, const float* B, const float s[3], int dim, cudaStream_t st) {
-    if (T > 0) unb_project_rows_kernel<<<(unsigned) T, 256, 0, st>>>(y, ld, B, s[0], s[1], s[2], dim, unb_fast());
+    if (T > 0 && unb_fast()) unb_project_rows_kernel<true><<<(unsigned) T, 256, 0, st>>>(y, ld, B, s[0], s[1], s[2], dim);
+    else if (T > 0) unb_project_rows_kernel<false><<<(unsigned) T, 256, 0, st>>>(y, ld, B, s[0], s[1], s[2], dim);
 }
 void unb_scale_cols(float* x, size_t ld, int T, const float* d, int n, cudaStream_t st) {
     if (T > 0 && d != nullptr && n > 0) unb_scale_cols_kernel<float><<<(unsigned) T, 256, 0, st>>>(x, ld, d, n);
