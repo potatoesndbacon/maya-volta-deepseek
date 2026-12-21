@@ -392,8 +392,25 @@ used experts into VRAM. The ramp is very aggressive at the patched settings, tho
 | 3, PP3xTP1 | 44.5 tok/s | 67.7 tok/s | 720 / 719 tok/s |
 | 2, TP2 | 39.0 tok/s | 46.7 tok/s | Not measured |
 
-For this model, the three-GPU result uses pipeline parallelism; TP3 does not
-load successfully. The two- and three-GPU throughput figures are warmed runs;
+For this model, the three-GPU result uses pipeline parallelism; TP3 did not
+load successfully at the time. The two- and three-GPU throughput figures are warmed runs;
 they do not measure the cold-start ramp at those GPU counts.
+
+### Three and two cards at 32K (21 December 2026)
+
+Since stas-dok's uneven attention-head split (`DS4_TP_UNEVEN_HEADS=1`, see the three-card section above), TP3 loads.
+Measured on the four-V100S machine (150 W each) with two or three of its cards, main `f75f07d4`, the recorded
+settings except `--tp` and `--max-context 65536`, 1214 UD-IQ2_XXS with Unbound. The recorded-numbers method: a
+32,768-token prompt, 512 tokens written greedily, three samples a case after a warm-up pass.
+
+| Cards | Read, one chat | Write, one chat | Two chats: read each / together | Two chats: write each | Experts in VRAM | Host RAM in use |
+|---|---:|---:|---:|---:|---:|---:|
+| 4, TP4 (recorded numbers, 18 December) | 1,739 tok/s | 136-142 tok/s | | | | |
+| 3, TP3 | 1,315 tok/s | 104.9 tok/s | 668 / 652, 1,264 tok/s | 66 / 61 tok/s | 48% (7,621 of 15,744) | 96 GB |
+| 2, TP2 | 1,238 tok/s | 90.6 tok/s | 646 / 625, 1,212 tok/s | 47 / 48 tok/s | 31% (4,898 of 15,744) | 117 GB |
+
+Time to the first word: about 25 s (TP3) and 26.5 s (TP2) for one 32K prompt, 50-54 s each for two at once. TP2
+needs about 117 GB of host RAM for the experts the cards do not hold (`DS4_REQUIRE_ALL_RAM=1`). The TP3 runs used
+none of the `MAYA_LAB_*` settings.
 
 For patch-based installation guidance, see [AGENTS.md](AGENTS.md).
